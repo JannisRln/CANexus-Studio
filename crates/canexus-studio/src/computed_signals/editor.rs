@@ -17,6 +17,10 @@ use crate::{
     toolbar_icons::{compact_icon, ToolbarIcon},
 };
 
+const SCRIPT: &str = "The script runs during a measurement or in a replay with scripts. \
+    In a handler, the value gets the time of the event. Only one script at a time can \
+    set the signal. It has no value while no script does.";
+
 const FUNCTIONS: &str = "Operators: + - * / % ^, comparisons < <= > >= == != (1 or 0), \
     and, or, not.\n\
     Functions: if(condition, then, else), min(…), max(…), abs, sqrt, exp, ln, log10, \
@@ -43,6 +47,8 @@ pub(crate) struct Editor {
     id: Option<String>,
     name: String,
     unit: String,
+    /// A script sets the value; the formula is only kept for changing back.
+    script: bool,
     formula: String,
     rows: Vec<Row>,
     /// Character of the formula where a signal is inserted.
@@ -72,6 +78,7 @@ impl Editor {
             id: None,
             name: String::new(),
             unit: String::new(),
+            script: false,
             formula: String::new(),
             rows: Vec::new(),
             cursor: 0,
@@ -92,6 +99,7 @@ impl Editor {
             id: Some(definition.id.clone()),
             name: definition.name.clone(),
             unit: definition.unit.clone(),
+            script: definition.script,
             formula: definition.formula.clone(),
             rows: rows.collect(),
             cursor: definition.formula.chars().count(),
@@ -109,6 +117,13 @@ impl Editor {
     }
 
     fn definition(&self, id: String) -> ComputedDefinition {
+        if self.script {
+            return ComputedDefinition {
+                unit: self.unit.trim().to_owned(),
+                script: true,
+                ..ComputedDefinition::new(id, self.name.trim())
+            };
+        }
         // Signals that are listed but not used are not saved.
         let used = names_in(&self.formula);
         let rows = self.rows.iter();
@@ -227,36 +242,15 @@ impl Editor {
             ds::text_field(ui, "Unit", edit, false);
         });
         ui.horizontal(|ui| {
-            ui.strong("Signals");
-            answer.pick = ds::button(ui, ButtonKind::Secondary, "+ Signal", true)
-                .on_hover_text("Choose a signal and write it into the formula")
-                .clicked();
+            ui.strong("Value from");
+            ds::radio(ui, &mut self.script, false, "Formula");
+            ds::radio(ui, &mut self.script, true, "Script");
         });
-        self.rows_ui(ui, signals, resolve);
-        let label = ui.strong("Formula");
-        let field = ui.scope_id().with("formula");
-        if std::mem::take(&mut self.continue_typing) {
-            use egui::text::{CCursor, CCursorRange};
-            let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
-            let cursor = CCursorRange::one(CCursor::new(self.cursor));
-            state.cursor.set_char_range(Some(cursor));
-            egui::TextEdit::store_state(ui.ctx(), field, state);
-            ui.memory_mut(|memory| memory.request_focus(field));
+        if self.script {
+            self.script_ui(ui);
+        } else {
+            self.formula_ui(ui, signals, resolve, answer);
         }
-        let output = egui::TextEdit::multiline(&mut self.formula)
-            .id(field)
-            .font(egui::TextStyle::Monospace)
-            .hint_text("for example torque * speed / 9550")
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .show(ui);
-        output.response.response.labelled_by(label.id);
-        if let Some(range) = output.cursor_range {
-            self.cursor = range.primary.index.0;
-        }
-        egui::CollapsingHeader::new("Operators and functions")
-            .default_open(false)
-            .show(ui, |ui| ui.label(FUNCTIONS));
 
         let definition = self.definition(match &self.id {
             Some(id) => id.clone(),
@@ -273,8 +267,11 @@ impl Editor {
                 check
             }
         };
-        let empty = definition.formula.is_empty();
-        if let Some(error) = check.error.as_ref().filter(|_| !empty) {
+        let empty = definition.formula.is_empty() && !definition.script;
+        // Without a name there is nothing to check yet.
+        let error = check.error.as_ref();
+        let unnamed = definition.script && definition.name.is_empty();
+        if let Some(error) = error.filter(|_| !empty && !unnamed) {
             ds::status(ui, StatusKind::Error, error);
         }
         if let Some(warning) = &check.warning {
@@ -311,6 +308,64 @@ impl Editor {
                 }
             }
         });
+    }
+
+    /// Shows how a script sets the signal.
+    fn script_ui(&self, ui: &mut egui::Ui) {
+        let name = match self.name.trim() {
+            "" => "Name",
+            name => name,
+        };
+        // A JSON string is also one of Python.
+        let name = serde_json::Value::from(name);
+        let line = format!("canexus.set_signal({name}, value)");
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&line).monospace()).selectable(true));
+            if ds::button(ui, ButtonKind::Secondary, "Copy", true).clicked() {
+                ui.ctx().copy_text(line);
+            }
+        });
+        ui.label(SCRIPT);
+    }
+
+    fn formula_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        signals: &ComputedSignals,
+        resolve: Resolve<'_>,
+        answer: &mut Answer,
+    ) {
+        ui.horizontal(|ui| {
+            ui.strong("Signals");
+            answer.pick = ds::button(ui, ButtonKind::Secondary, "+ Signal", true)
+                .on_hover_text("Choose a signal and write it into the formula")
+                .clicked();
+        });
+        self.rows_ui(ui, signals, resolve);
+        let label = ui.strong("Formula");
+        let field = ui.scope_id().with("formula");
+        if std::mem::take(&mut self.continue_typing) {
+            use egui::text::{CCursor, CCursorRange};
+            let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
+            let cursor = CCursorRange::one(CCursor::new(self.cursor));
+            state.cursor.set_char_range(Some(cursor));
+            egui::TextEdit::store_state(ui.ctx(), field, state);
+            ui.memory_mut(|memory| memory.request_focus(field));
+        }
+        let output = egui::TextEdit::multiline(&mut self.formula)
+            .id(field)
+            .font(egui::TextStyle::Monospace)
+            .hint_text("for example torque * speed / 9550")
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        output.response.response.labelled_by(label.id);
+        if let Some(range) = output.cursor_range {
+            self.cursor = range.primary.index.0;
+        }
+        egui::CollapsingHeader::new("Operators and functions")
+            .default_open(false)
+            .show(ui, |ui| ui.label(FUNCTIONS));
     }
 
     /// Whether the signal at `index` can have this name.

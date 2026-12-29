@@ -1,12 +1,19 @@
 # Implementation status
 
+## DEV-044 / DEV-042 — Signals computed by a script (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4060547f`; PR #663. Owned scope: Core `measurement/runtime/script.rs` (new), `script_ipc/signals.rs` (new), `measurement/runtime.rs`, `measurement/runtime/computed.rs`, `script_ipc.rs`, `script_ipc/replay.rs`, `script_ipc/status.rs`, `script_engine/worker.py`, `script_engine/canexus.pyi`; Project `computed_definition.rs`; Studio `computed_signals.rs`, `computed_signals/editor.rs`, `signals.rs`, `signal_picker.rs`, `capture.rs`, `replay_scripts.rs`, `offline_source.rs`. REQ-SIG-013, REQ-SCR-017 (partial), DEV-DEC-143.
+- Added: a computed signal gets its values from a [script](DEV-044-computed-signals.md#signals-of-a-script) instead of a formula, with `canexus.set_signal`. The values have the times of the events the script works on, during a measurement and in a replay.
+- Evidence (Linux, local): Clippy; 3687 workspace tests passed, 85 ignored; the ignored tests of the script engine and Script Manager passed with CPython 3.13. Tests run a real Python worker: time, invalid values, a second script, the end of the script, and a replay at full speed, twice with the same times. In the running app (Xvfb, light): created a signal, measured the demo vehicle with a script that smooths the battery voltage, stopped the script, saved. Not checked: a loaded bus, a real adapter or ECU, native Windows use.
+- Remaining for REQ-SCR-017: scripts cannot read computed signals or define triggers yet.
+
 ## DEV-044 — Computed signals by formula (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3534fbfc`; PR #662. Owned scope: Core `measurement/formula.rs` (new), `measurement/runtime/computed.rs` (new), `measurement.rs`, `measurement/runtime.rs`, `measurement/xcp.rs`, `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs`; Project `computed_definition.rs` (new), `discovery.rs`, `objects.rs`; Studio `computed_signals.rs`, `computed_signals/editor.rs` (new), `signals.rs`, `signal_picker.rs`, `plot.rs`, `value_table.rs`, `project_ui.rs`, `offline_source.rs`, `demo-project-v18`. REQ-SIG-013 (partial), DEV-DEC-142.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `3534fbfc`; PR #662, merged as `4060547f` with 11 of 11 checks passed on `f70fe3de`. Owned scope: Core `measurement/formula.rs` (new), `measurement/runtime/computed.rs` (new), `measurement.rs`, `measurement/runtime.rs`, `measurement/xcp.rs`, `measurement/xcp_replay.rs`, `measurement/xcp_replay/polls.rs`; Project `computed_definition.rs` (new), `discovery.rs`, `objects.rs`; Studio `computed_signals.rs`, `computed_signals/editor.rs` (new), `signals.rs`, `signal_picker.rs`, `plot.rs`, `value_table.rs`, `project_ui.rs`, `offline_source.rs`, `demo-project-v18`. REQ-SIG-013 (partial), DEV-DEC-142.
 - Added: [computed signals](DEV-044-computed-signals.md) from DBC signals, ECU variables, CANopen signals and other computed signals, with unit, time and quality. Created in the Signal Explorer, saved with the project, shown in Graphics and Numeric Display, live and in recordings.
 - The demo project shows one, `Battery power`. It gets a new folder.
 - Evidence (Linux, local): Clippy; 3684 workspace tests passed, 83 ignored. The tests record the demo vehicle as PCAPNG and MDF4 and compare five computed signals live and in the replay, one of them over other computed ones. In the running app (Xvfb): created and changed signals from DBC and XCP, a wrong formula, a missing signal and different units; saved, measured, recorded and replayed; dark and light. Not checked: a loaded bus, a real adapter or ECU, native Windows use.
-- Remaining for REQ-SIG-013: signals computed by Python. Triggers and scripts cannot use computed signals yet.
+- Remaining: signals computed by Python (see above). Triggers and scripts cannot use computed signals yet.
 
 ## DEV-013 / DEV-031 — An interrupted MDF4 recording opens too (2026-12-29)
 

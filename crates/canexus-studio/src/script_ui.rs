@@ -2748,7 +2748,7 @@ canexus.run()
         ui: ScriptUi,
         replay: Option<crate::offline_source::OfflineSession>,
         seen: Vec<(Severity, String, String)>,
-        _hub: crate::signal_store::SignalHub,
+        hub: crate::signal_store::SignalHub,
         _dir: tempfile::TempDir,
     }
 
@@ -2778,7 +2778,7 @@ canexus.run()
                 &Default::default(),
             )
             .unwrap();
-            let hub = crate::signal_store::SignalHub::with_capacity(64).unwrap();
+            let hub = crate::signal_store::SignalHub::with_capacity(1000).unwrap();
             let replay = crate::offline_source::OfflineSession::start_with_signals(
                 opened,
                 Some(hub.feed(crate::signal_store::FeedOrigin::Replay)),
@@ -2789,7 +2789,7 @@ canexus.run()
                 ui,
                 replay: Some(replay),
                 seen: Vec::new(),
-                _hub: hub,
+                hub,
                 _dir: dir,
             }
         }
@@ -2871,6 +2871,88 @@ canexus.run(on_loss=lambda *lost: canexus.write(f"lost {lost}", level="error"))
         rig.play("channels ['Body', 'Chassis']");
         rig.wait_line("send: receive_only_channel");
         rig.wait_line("all messages");
+        rig.close();
+    }
+
+    #[test]
+    #[ignore = "requires a local CPython"]
+    fn real_python_signal_has_the_recorded_times_at_any_speed_and_again_after_a_jump() {
+        use canexus_core::measurement::runtime::computed::{ComputedSet, ComputedSignal};
+        let frames: Vec<_> = (0..20_000).map(crate::recording_fixtures::frame).collect();
+        let mut rig = ReplayRig::new(
+            r#"import canexus
+
+@canexus.on_message(can_id=0x110, channel="Body")
+def message(frame):
+    canexus.set_signal("Message", frame["timestamp_ns"] / 1e6)
+    if frame["timestamp_ns"] == (16 + 256 * 78) * 1_000_000:
+        canexus.write("all messages")
+
+ticks = 0
+
+@canexus.on_timer(interval_ms=100)
+def timer():
+    global ticks
+    ticks += 1
+    canexus.set_signal("Timer", ticks)
+
+canexus.write("ready")
+canexus.run()
+"#,
+            &frames,
+            |_| {},
+        );
+        let signals = ["Message", "Timer"].map(|name| ComputedSignal {
+            meta: crate::computed_signals::meta(name, ""),
+            name: name.to_owned(),
+            formula: None,
+            inputs: Vec::new(),
+        });
+        rig.hub
+            .set_active_origin(crate::signal_store::FeedOrigin::Replay);
+        rig.hub.with_state(|state| {
+            for signal in &signals {
+                state.select(signal.meta.clone()).unwrap();
+            }
+            state.set_computed(Arc::new(ComputedSet::new(signals.to_vec()).0));
+        });
+        // Time in milliseconds and value.
+        let samples = |rig: &ReplayRig, index: usize| {
+            rig.hub.with_state(|state| {
+                let key = &signals[index].meta.key;
+                let mut series = state.series().iter();
+                let series = series.find(|series| series.meta.key == *key);
+                let samples = series.into_iter().flat_map(|series| series.samples());
+                samples
+                    .map(|sample| {
+                        let value = sample.observation.reading.physical().unwrap().as_f64();
+                        ((sample.t * 1e3).round() as u64, value.round() as u64)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let messages: Vec<_> = (0..79).map(|n| (16 + 256 * n, 16 + 256 * n)).collect();
+        let complete = |rig: &ReplayRig| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while samples(rig, 0).len() < messages.len() || samples(rig, 1).len() < 199 {
+                let found = (samples(rig, 0), samples(rig, 1));
+                assert!(Instant::now() < deadline, "{found:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(samples(rig, 0), messages);
+            samples(rig, 1)
+        };
+        rig.play("ready");
+        rig.wait_line("all messages");
+        let first = complete(&rig);
+        let expected: Vec<_> = (1..=199).map(|tick| (100 * tick, tick)).collect();
+        assert_eq!(first, expected);
+        rig.seen.clear();
+        rig.replay.as_ref().unwrap().play();
+        rig.wait_line("all messages");
+        let times: Vec<_> = complete(&rig).iter().map(|(time, _)| *time).collect();
+        let expected: Vec<_> = expected.iter().map(|(time, _)| *time).collect();
+        assert_eq!(times, expected);
         rig.close();
     }
 

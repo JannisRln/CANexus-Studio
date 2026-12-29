@@ -1,6 +1,7 @@
 """Internal worker bootstrap; loaded by the Rust supervisor, not the project."""
 import copy
 import json
+import math
 import os
 import runpy
 import secrets
@@ -818,6 +819,48 @@ def value(name, *, ecu=None, file=None):
     return found[0][1] if found else None
 
 
+# The event a handler runs for, so that signals it sets get its time.
+_event = None
+
+
+def set_signal(name, value, *, timestamp_ns=None):
+    """Set the value of a signal this script computes.
+
+    Create the signal first in the Signal Explorer: New computed signal...,
+    set by a script. Plots and value displays then show it like any other.
+    In a handler the value gets the time of the event, else that of the newest
+    message; timestamp_ns is a timestamp_ns of an event. A value older than
+    the last one is dropped. nan and None mean that there is no valid value.
+
+    Raises ScriptApiError: "unknown_signal", "ambiguous_signal" (several have
+    this name), "signal_has_formula", "signal_in_use" (another script sets it),
+    "no_measurement" or "ambiguous_time" (in a replay, the channels have
+    different clocks and the channel of the time is not known).
+    """
+    if not isinstance(name, str):
+        raise TypeError("name must be a string")
+    if timestamp_ns is not None and (type(timestamp_ns) is not int or timestamp_ns < 0):
+        raise ValueError("timestamp_ns must be a timestamp_ns of an event")
+    value = None if value is None else float(value)
+    channel = timeline_ns = None
+    if _event is not None:
+        channel = _event.get("logical_channel", _event.get("channel"))
+        if timestamp_ns is None:
+            timestamp_ns = _event.get("timestamp_ns")
+            timeline_ns = _event.get("timeline_ns")
+    params = {"name": name, "timestamp_ns": timestamp_ns, "timeline_ns": timeline_ns,
+              "value": value if value is not None and math.isfinite(value) else None,
+              "channel": channel if isinstance(channel, str) else None}
+    for wait in (0.001, 0.005, 0.02, 0.1, None):
+        try:
+            _call("set_signal", params)
+            return
+        except ScriptApiError as error:
+            if error.code != "unavailable" or wait is None:
+                raise
+            time.sleep(wait)  # The host is busy.
+
+
 _watched_names = []
 
 
@@ -1353,7 +1396,7 @@ class _ReplayTimers:
         self._read = read
         self._periods = periods  # nanoseconds by handler
         self._routes = routes  # channels by timeout handler; timers have none
-        self._fire = fire
+        self._fire = fire  # with the handler and its time
         self._stopped = stopped
         self._timers = tuple(i for i in periods if i not in routes)
         self._deadlines = {}
@@ -1394,7 +1437,7 @@ class _ReplayTimers:
                 del self._deadlines[i]  # Once, until the message is back.
             else:
                 self._deadlines[i] = at + self._periods[i]
-            self._fire(i)
+            self._fire(i, at)
 
     def _timeouts(self, name):
         return [i for i, names in self._routes.items() if name in names]
@@ -1568,7 +1611,7 @@ class _EventRegistry:
             return stop is not None and self._invoke(stop)
 
         replay = self._replay_timers(
-            {0: interval * 1_000_000}, {}, lambda _: self._invoke(timer), stopped)
+            {0: interval * 1_000_000}, {}, lambda _, at: self._invoke(timer, event={"timeline_ns": at}), stopped)
         if replay is None:
             return kwargs
         cache = kwargs.get("cache")
@@ -1623,14 +1666,24 @@ class _EventRegistry:
                 raise TypeError("event handlers must be synchronous functions")
 
     @staticmethod
-    def _invoke(function, *args):
+    def _invoke(function, *args, event=None):
         import inspect
 
+        global _event
         observer = _EventRegistry.observer
-        if observer is None:
-            result = function(*args)
-        else:
-            result = observer.measure(function, args)
+        outer = _event
+        if event is None:
+            event = next((arg for arg in reversed(args)
+                          if isinstance(arg, dict) and "timestamp_ns" in arg), None)
+        # A loop that wraps its handlers calls some without an event.
+        _event = event if event is not None else outer
+        try:
+            if observer is None:
+                result = function(*args)
+            else:
+                result = observer.measure(function, args)
+        finally:
+            _event = outer
         # A regular wrapper or callable may hide an async/generator body.
         # Never silently discard an unexecuted callback or stop predicate.
         if inspect.iscoroutine(result) or inspect.isgenerator(result):
@@ -1923,7 +1976,7 @@ class _EventRegistry:
             {i: handlers[i][4] * 1_000_000 for i in periods},
             {i: routes[i] if multi else (channel,) for i in periods
              if handlers[i][0] == "timeout"},
-            lambda i: self._invoke(handlers[i][5]), stopped)
+            lambda i, at: self._invoke(handlers[i][5], event={"timeline_ns": at}), stopped)
 
         def dispatch_frame(frame):
             key = identity(frame["logical_channel"] if multi else channel,
@@ -1936,6 +1989,8 @@ class _EventRegistry:
                        if handlers[i][3] in (None, direction)]
             if not matches:
                 return
+            event = {"timestamp_ns": frame["timestamp_ns"],
+                     "channel": key[0] if multi else channel}
             now = time.monotonic()
             for i in matches:
                 if handlers[i][0] == "timeout":
@@ -1947,7 +2002,7 @@ class _EventRegistry:
                 if stopped():
                     return
                 if handlers[i][0] == "message":
-                    self._invoke(handlers[i][5], frame)
+                    self._invoke(handlers[i][5], frame, event=event)
                 elif handlers[i][0] == "pdo":
                     for number, position, described in mapped[i][key]:
                         if number not in pdos:
@@ -1956,13 +2011,16 @@ class _EventRegistry:
                             return
                         self._invoke(handlers[i][5], {
                             **described, "value": pdos[number][position],
-                            "direction": direction, "timestamp_ns": frame["timestamp_ns"]})
+                            "direction": direction, "timestamp_ns": frame["timestamp_ns"]},
+                            event=event)
 
         def dispatch_signal(signal, frame):
             key = identity(frame["logical_channel"] if multi else channel,
                            (frame["can_id"], frame["extended"], signal["name"]))
             if replay is not None:
                 replay.message(key[0] if multi else channel, frame["timestamp_ns"])
+            event = {"timestamp_ns": frame["timestamp_ns"],
+                     "channel": key[0] if multi else channel}
             old = previous.get(key)
             value = signal.get("physical")
             if value is None:
@@ -1974,9 +2032,9 @@ class _EventRegistry:
                     return
                 kind, _, _, _, _, function = handlers[i]
                 if kind == "signal":
-                    self._invoke(function, signal, frame)
+                    self._invoke(function, signal, frame, event=event)
                 elif kind == "change" and old is not None and value is not None and old != value:
-                    self._invoke(function, old, value)
+                    self._invoke(function, old, value, event=event)
 
         def dispatch_status():
             nonlocal position, status_due
@@ -2265,6 +2323,7 @@ sdk.trace = trace
 sdk.channels = channels
 sdk.values = values
 sdk.value = value
+sdk.set_signal = set_signal
 sdk.subscription_stats = subscription_stats
 sdk.transport_info = transport_info
 sdk.transport_capabilities = transport_capabilities

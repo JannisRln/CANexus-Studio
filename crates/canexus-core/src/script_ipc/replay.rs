@@ -68,6 +68,27 @@ impl ScriptStatus {
         }
     }
 
+    /// Timeline minus timestamp on this channel, `None` before its first
+    /// frame. Without a channel, all channels must have the same clock.
+    pub(super) fn replay_offset(
+        &self,
+        channel: Option<ChannelId>,
+    ) -> Result<Option<i64>, &'static str> {
+        let replay = self.replay.lock();
+        let Some(position) = replay.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(channel) = channel {
+            return Ok(position.offsets.get(&channel).copied());
+        }
+        let mut offsets = position.offsets.values().copied();
+        let first = offsets.next();
+        if offsets.any(|offset| Some(offset) != first) {
+            return Err("ambiguous_time");
+        }
+        Ok(first)
+    }
+
     /// Every frame up to `timeline_ns` was submitted.
     pub fn set_replay_position(&self, timeline_ns: u64) {
         if let Some(position) = self.replay.lock().as_mut() {

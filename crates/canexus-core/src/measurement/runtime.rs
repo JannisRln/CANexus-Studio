@@ -56,9 +56,11 @@ use crate::{
 
 pub mod catalog;
 pub mod computed;
+pub mod script;
 mod transfers;
 use catalog::{build_catalog, DbcSet, FrameMatch};
 use computed::{ComputedSet, Held};
+use script::ScriptSample;
 
 /// Samples retained per signal; older samples are overwritten and counted.
 pub const SAMPLE_CAPACITY: usize = 16_384;
@@ -485,6 +487,8 @@ pub struct StoreState {
     computed_revision: u64,
     /// Kept inputs may allow values that were not computed yet.
     computed_open: bool,
+    /// Computed signals a running script sets.
+    script_signals: Vec<SignalKey>,
     series: Vec<Series>,
     /// Series created so far.
     serials: u64,
@@ -493,6 +497,8 @@ pub struct StoreState {
     counters: Counters,
     origin: Option<(ClockDomainId, u64)>,
     newest_t: Option<f64>,
+    /// Timestamp of the last sample or frame, for its clock.
+    newest_stamp: Option<EventTimestamp>,
     /// Like `newest_t`, but of frames only.
     newest_frame_t: Option<f64>,
     last_frame: Option<Instant>,
@@ -532,6 +538,7 @@ impl StoreState {
             computed: Arc::default(),
             computed_revision: 0,
             computed_open: false,
+            script_signals: Vec::new(),
             series: Vec::new(),
             serials: 0,
             capacity: capacity.clamp(1, SAMPLE_CAPACITY),
@@ -539,6 +546,7 @@ impl StoreState {
             counters: Counters::default(),
             origin: None,
             newest_t: None,
+            newest_stamp: None,
             newest_frame_t: None,
             last_frame: None,
             revision: 0,
@@ -685,6 +693,9 @@ impl StoreState {
         if key.as_canopen().is_some() {
             return self.frame_source(key).is_some();
         }
+        if self.is_script(key) {
+            return self.script_signals.contains(key);
+        }
         if key.as_computed().is_some() {
             return self.computed_available(key);
         }
@@ -757,7 +768,7 @@ impl StoreState {
     /// The latest-value freshness, including provider retirement.
     #[must_use]
     pub fn freshness(&self, series: &Series) -> Freshness {
-        if series.meta.key.as_computed().is_some() {
+        if series.meta.key.as_computed().is_some() && !self.is_script(&series.meta.key) {
             return self.computed_freshness(&series.meta.key, series.bus);
         }
         if self.object_available(&series.meta.key) {
@@ -770,6 +781,10 @@ impl StoreState {
 
     /// Longest time between two updates of a signal in seconds.
     fn update_deadline(&self, key: &SignalKey) -> f64 {
+        if self.is_script(key) {
+            // A script sets values when it wants to.
+            return f64::INFINITY;
+        }
         if key.as_computed().is_some() {
             // Each input causes a value, so the fastest one sets the pace.
             let sources = self.computed.sources(key).iter();
@@ -1030,6 +1045,8 @@ impl StoreState {
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
+        self.newest_stamp = None;
+        self.script_signals.clear();
         self.newest_frame_t = None;
         self.last_frame = None;
     }
@@ -1246,6 +1263,7 @@ impl StoreState {
                 t
             };
             self.newest_t = Some(self.newest_t.map_or(t, |newest| newest.max(t)));
+            self.newest_stamp = Some(observation.timestamp);
             self.last_frame = Some(Instant::now());
             let bus = Bus {
                 source: event_id.source.get(),
@@ -1414,6 +1432,7 @@ impl Decoder {
                 t
             };
             state.newest_t = Some(state.newest_t.map_or(t, |newest| newest.max(t)));
+            state.newest_stamp = Some(event.timestamp);
             state.newest_frame_t = Some(state.newest_frame_t.map_or(t, |newest| newest.max(t)));
             let frame = &event.value;
             if frame.flags().remote {
@@ -1647,6 +1666,10 @@ enum Input {
         batch: XcpBatch,
         timeline_ns: Option<Vec<u64>>,
     },
+    /// A value a script set, on the bus its series belongs to.
+    Script { sample: ScriptSample, bus: Bus },
+    /// No script sets these signals any more.
+    ScriptEnded(Vec<super::ComputedSignalKey>),
 }
 
 /// Frames resolved for one decode step.
@@ -2051,7 +2074,7 @@ impl SignalFeed {
     /// as lost and marks a gap. Replay input waits until there is space or
     /// the owner is fenced, so offline decoding never loses data.
     fn push(&self, producer: Producer, epoch: u64, input: Input, count: u64) {
-        let frames = !matches!(input, Input::Xcp { .. });
+        let frames = matches!(input, Input::Frames { .. } | Input::Batch { .. });
         let chunk = Chunk {
             epoch,
             origin: self.origin,
@@ -2101,6 +2124,14 @@ impl SignalFeed {
         let producer = self.producer?;
         let epoch = self.shared.epoch.load(Ordering::SeqCst);
         self.accepts(producer, epoch).then_some((producer, epoch))
+    }
+
+    /// Like [`Self::admission`], also while no signal is selected.
+    fn owner_admission(&self) -> Option<(Producer, u64)> {
+        let producer = self.producer?;
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        self.accepts_owner(producer, epoch)
+            .then_some((producer, epoch))
     }
 
     fn send(
@@ -2300,6 +2331,14 @@ fn run_worker(shared: &Shared) {
         let (events, timeline_ns, gaps) = match chunk.input {
             Input::Xcp { batch, timeline_ns } => {
                 state.process_xcp(batch, timeline_ns.as_deref());
+                continue;
+            }
+            Input::Script { sample, bus } => {
+                state.process_script(sample, bus);
+                continue;
+            }
+            Input::ScriptEnded(signals) => {
+                state.end_script(&signals);
                 continue;
             }
             Input::Frames {

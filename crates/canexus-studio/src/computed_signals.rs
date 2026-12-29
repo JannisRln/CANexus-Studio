@@ -52,6 +52,14 @@ impl Entry {
         binding(&self.definition.id)
     }
 
+    /// How the value comes about, for lists.
+    pub(crate) fn origin(&self) -> String {
+        match self.definition.script {
+            true => "Set by a script".to_owned(),
+            false => format!("= {}", self.definition.formula.replace('\n', " ")),
+        }
+    }
+
     pub(crate) fn meta(&self) -> SeriesMeta {
         meta(&self.definition.id, &self.definition.unit)
     }
@@ -349,6 +357,15 @@ fn prepare(
         warning: None,
     };
     definition.validate().map_err(wrong)?;
+    if definition.script {
+        let signal = ComputedSignal {
+            meta: meta(&definition.id, &definition.unit),
+            name: definition.name.clone(),
+            formula: None,
+            inputs: Vec::new(),
+        };
+        return Ok((signal, None));
+    }
     let formula = definition.parsed().map_err(wrong)?;
     let mut inputs = Vec::new();
     for name in formula.inputs() {
@@ -378,7 +395,7 @@ fn prepare(
     let signal = ComputedSignal {
         meta: meta(&definition.id, &definition.unit),
         name: definition.name.clone(),
-        formula,
+        formula: Some(formula),
         inputs,
     };
     Ok((signal, warning))
@@ -409,6 +426,15 @@ fn check(
             },
         )
         .collect();
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for definition in definitions {
+        *names.entry(&definition.name).or_default() += 1;
+    }
+    for (definition, check) in definitions.iter().zip(&mut checks) {
+        if definition.script && names.get(definition.name.as_str()) > Some(&1) {
+            check.warning = Some("Another signal has this name, so no script can set it".into());
+        }
+    }
     let (set, left) = ComputedSet::new(signals);
     let left: HashSet<&str> = left.iter().map(|key| key.id.as_str()).collect();
     let names: HashMap<&str, &str> = definitions
@@ -556,6 +582,25 @@ mod tests {
         let found = checks(&[("a", "speed *"), ("b", "d + 1")]);
         assert!(found[0].wrong);
         assert_eq!(found[1].error.as_deref(), Some("d: d does not exist"));
+    }
+
+    #[test]
+    fn a_signal_of_a_script_needs_no_formula_but_its_own_name() {
+        let script = |id: &str, name: &str| ComputedDefinition {
+            script: true,
+            ..ComputedDefinition::new(id, name)
+        };
+        let (one, other) = (script("a", "Power"), script("b", "power"));
+        let formula = definition("c", "a + speed");
+        let found = check(&[&one, &other, &formula], Path::new("/p"), &resolve);
+        assert_eq!(found.1, vec![Check::default(); 3]);
+        assert_eq!(found.0.signals().count(), 3);
+        let same = script("d", "Power");
+        let found = check(&[&one, &same], Path::new("/p"), &resolve).1;
+        for check in found {
+            assert_eq!(check.error, None);
+            assert!(check.warning.unwrap().contains("this name"));
+        }
     }
 
     #[test]

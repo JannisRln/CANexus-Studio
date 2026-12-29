@@ -258,8 +258,8 @@ impl SignalPicker {
                     .map(|entry| Choice {
                         name: entry.definition.name.clone(),
                         detail: match entry.definition.unit.as_str() {
-                            "" => entry.definition.formula.clone(),
-                            unit => format!("{} · {unit}", entry.definition.formula),
+                            "" => entry.origin(),
+                            unit => format!("{} · {unit}", entry.origin()),
                         },
                         binding: Ok(entry.binding()),
                     })
