@@ -15,7 +15,11 @@ use super::{
     ecu_create::{self, ResourceField},
     signal_list,
 };
-use crate::{project_ui::ProjectUi, toolbar_icons::ToolbarIcon};
+use crate::{
+    file_picker::{FileFilter, FilePicker},
+    project_ui::ProjectUi,
+    toolbar_icons::ToolbarIcon,
+};
 
 /// The ECUs tab of the Measurement setup dialog.
 #[derive(Default)]
@@ -84,6 +88,8 @@ struct Form {
     a2l_events: Option<A2lEvents>,
     /// Result of the last A2L import.
     a2l_note: Option<(StatusKind, String)>,
+    /// Dialog for the place of the ELF on this computer.
+    local_elf: FilePicker,
     /// RAM ranges being read from the ELF off the GUI thread.
     elf_ranges: Option<ElfRanges>,
     elf_note: Option<(StatusKind, String)>,
@@ -195,6 +201,7 @@ impl Form {
             rates: ecu.daq.rates.clone(),
             a2l_events: None,
             a2l_note: None,
+            local_elf: FilePicker::default(),
             elf_ranges: None,
             elf_note: None,
             error: None,
@@ -592,9 +599,30 @@ impl EcuSetup {
         } else {
             None
         };
-        form_ui(ui, form, &channels, &directory, &shown, |ui| {
+        let saved_elf = table.get("elf").and_then(Value::as_str);
+        let mut local = LocalElf {
+            // A path that was only typed has no place to change yet.
+            known: saved_elf == Some(form.elf.value.trim())
+                && opened_elf(project, form.elf.value.trim()),
+            path: project
+                .local_elf(form.elf.value.trim())
+                .map(std::path::Path::to_owned),
+            busy: project.workspace_busy(),
+            change: None,
+        };
+        form_ui(ui, form, &mut local, &channels, &directory, &shown, |ui| {
             signal_list::connection_test(ui, &id, hint);
         });
+        if let Some(path) = local.change {
+            let expression = form.elf.value.trim().to_owned();
+            if let Err(error) = project.set_local_elf(expression, path) {
+                form.error = Some(error);
+            }
+        }
+        if local.busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // Compare meaning, not formatting: key order and implicit defaults
         // are no change.
         let parsed = |table: &Table| {
@@ -897,7 +925,12 @@ fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String], directory: &st
 
 /// Says where the memory comes from, and enters the RAM of the chosen ELF on
 /// request.
-fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path) {
+fn elf_ranges_ui(
+    ui: &mut egui::Ui,
+    form: &mut Form,
+    local: Option<&std::path::Path>,
+    directory: &std::path::Path,
+) {
     if let Some(receiver) = &form.elf_ranges {
         match receiver.try_recv() {
             Ok(result) => {
@@ -942,7 +975,7 @@ fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path
         .clicked()
     {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let path = directory.join(&elf);
+        let path = local.map_or_else(|| directory.join(&elf), std::path::Path::to_owned);
         std::thread::spawn(move || {
             let _ = sender.send(
                 std::fs::read(&path)
@@ -967,9 +1000,80 @@ fn elf_ranges_ui(ui: &mut egui::Ui, form: &mut Form, directory: &std::path::Path
     }
 }
 
+/// Where this computer has the ELF of the shown ECU.
+struct LocalElf {
+    /// Whether the project knows the ELF, so that it can have a place here.
+    known: bool,
+    path: Option<std::path::PathBuf>,
+    busy: bool,
+    /// The choice of the user; `Some(None)` returns to the project's path.
+    change: Option<Option<std::path::PathBuf>>,
+}
+
+fn opened_elf(project: &ProjectUi, expression: &str) -> bool {
+    project.open_project().is_some_and(|opened| {
+        opened.resources.iter().any(|resource| {
+            resource.kind == canexus_project::ResourceKind::Elf && resource.expression == expression
+        })
+    })
+}
+
+/// The place of the ELF on this computer. A choice applies at once, because
+/// it changes no project file.
+fn local_elf_ui(
+    ui: &mut egui::Ui,
+    picker: &mut FilePicker,
+    local: &mut LocalElf,
+    directory: &std::path::Path,
+) {
+    if !local.known {
+        return;
+    }
+    const TITLE: &str = "Choose the ELF on this computer";
+    ui.horizontal_wrapped(|ui| {
+        ui.small("This computer").on_hover_text(
+            "Where you have this firmware, if your build folder is another one. It applies at once, only to you, and is not part of the project. Signals and settings keep the path of the project.",
+        );
+        match &local.path {
+            Some(path) => ui.small(path.display().to_string()),
+            None => ui.weak("uses the path of the project"),
+        };
+        if components::button(ui, ButtonKind::Quiet, "Choose…", !local.busy)
+            .on_hover_text(TITLE)
+            .clicked()
+        {
+            picker.open(
+                ui,
+                TITLE,
+                FileFilter {
+                    extensions: ELF_EXTENSIONS,
+                },
+                "",
+                local
+                    .path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .or(Some(directory)),
+            );
+        }
+        if local.path.is_some()
+            && components::button(ui, ButtonKind::Quiet, "Use the project's path", !local.busy)
+                .clicked()
+        {
+            local.change = Some(None);
+        }
+    });
+    if let Some(path) = picker.ui(ui) {
+        local.change = Some(Some(path));
+    }
+}
+
+const ELF_EXTENSIONS: &[&str] = &["elf", "axf", "out"];
+
 fn form_ui(
     ui: &mut egui::Ui,
     form: &mut Form,
+    local: &mut LocalElf,
     channels: &[String],
     directory: &std::path::Path,
     shown: &[String],
@@ -987,10 +1091,11 @@ fn form_ui(
             directory,
             "ELF / DWARF",
             "Choose firmware ELF",
-            &["elf", "axf", "out"],
+            ELF_EXTENSIONS,
         ) {
             form.error = Some(error);
         }
+        local_elf_ui(ui, &mut form.local_elf, local, directory);
         if let Err(error) = form.a2l.show(ui, directory, "A2L", "Choose A2L", &["a2l"]) {
             form.error = Some(error);
         }
@@ -1153,7 +1258,7 @@ fn form_ui(
             ui.label("Address ranges").on_hover_text(
             "Without a range, the RAM of the firmware ELF is measured and nothing is written. With ranges, only variables inside them are measured, or written from a Calibration Table. Constants and read-only memory of the ELF are never written. Leave ECU start empty when the ECU uses the ELF addresses (TriCore and most 32-bit MCUs).",
         );
-            elf_ranges_ui(ui, form, directory);
+            elf_ranges_ui(ui, form, local.path.as_deref(), directory);
             let mut remove = None;
             let field =
                 |ui: &mut egui::Ui, value: &mut String, width: f32, limit: usize, hint: &str| {

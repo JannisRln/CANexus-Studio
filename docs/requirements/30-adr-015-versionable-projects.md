@@ -22,7 +22,7 @@ A page file mixes three things with different owners: content (which signals), a
 | Level | Holds | Place | Git |
 |---|---|---|---|
 | Project | ECUs, channels, DBC, limits, triggers, pages, widgets and their signals, default layout, default view | `canexus.toml`, `canexus/…` | yes |
-| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, personal pages | `canexus/local/` | no, ignores itself |
+| Person in this checkout | Own layout, splitters, column widths, sorting, active filters, personal pages, own firmware folder | `canexus/local/` | no, ignores itself |
 | Person on this computer | Text size, theme, density, shortcuts | user profile | no |
 | Computer | Hardware mapping, selected page and tab, windows, monitor positions, plugin trust, TX permission, credentials, caches | user profile | no |
 
@@ -96,6 +96,7 @@ The least important neighbour is the one with the smallest area: the person who 
 - `git clean -fdx` deletes it, also what is ignored. The user documentation has to say so.
 - If the project folder is read-only, the personal level goes to the user profile. Several people on one writable network folder still share it; a choice for that case is open.
 - **Nothing with permission or safety meaning is read from it.** A project folder can come from someone else. Hardware mapping, plugin trust, TX permission and credentials stay in the user profile.
+- One entry there names a file with technical meaning: where this computer has the firmware of an ECU ([rules](xcp-project-storage-contract.md#firmware-path-of-one-computer-2026-12-29-dev-dec-146)). It cannot loosen a check. The ECU must match the file that is really read, and whether and where something may be written is only in the project.
 - If its files were added to Git by force, `canexus-cli project check` reports it.
 
 ## Contract for widgets and plugins

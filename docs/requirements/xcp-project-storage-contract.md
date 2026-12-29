@@ -70,7 +70,7 @@ slave_id = 1793
 extended = false
 timeout_ms = 1000
 [identity]
-kind = "vendor_get_id_build_id"
+kind = "epk"
 [connection]
 mode = "manual"
 detection = "passive"
@@ -84,9 +84,6 @@ prescaler = 1
 start = "with_measurement"
 ieee754 = true
 timestamp = true
-[[daq.ranges]]
-elf_start = 0x70000000
-length = 0x18000
 ```
 
 Transport requires stable logical channel, explicit direction/identifier format, bounded timeout, actual provider capability; Ethernet endpoint only when supported. Identity contract specifies actual configured GET_ID semantics, never assumes arbitrary vendor ID is a build ID. Event IDs/periods from configured metadata/A2L/ECU capabilities; no guessed events. Connection policy defaults and guards: [lifecycle contract](xcp-session-lifecycle.md). Store authorization nowhere in shared or personal configuration.
@@ -167,9 +164,39 @@ Widgets and computed signals name a variable of an ECU like this:
 - The Symbol Explorer keeps the type a chosen variable had (`expected`), because REQ-XCP-UX-015 asks for a review when it changes.
 - Recordings keep the full route and firmware, so that they can be read without the project.
 
+## Values that follow the firmware (2026-12-29, [DEV-DEC-145](../development/DECISIONS.md))
+
+An ECU file holds no number that changes with a build:
+
+| Value | Without an entry | With an entry |
+|---|---|---|
+| Memory (`[[daq.ranges]]`) | The writable memory of the ELF is **measured**; **nothing is written** | Only these ranges are measured, and Calibration Tables and arrays can write there |
+| EPK (`[identity] kind = "epk"`) | Address and length of the EPK text in the ELF | `address` and `length`, always both |
+
+- Writing needs both: a range that a person entered, and a matching identity. All other checks of a write stay as they are.
+- The check itself is the same with and without an address: the ECU must hold exactly the bytes of the ELF, else nothing is measured or written.
+- An EPK is taken from the ELF only if it is clear: a read-only text of at least 8 printable characters whose name contains "epk". The shortest name wins. If there are several, the ECU is not measured until the address is entered.
+- Enter ranges for a device whose addresses differ from the ELF (`ecu_start`), and for constants that shall be measured. Entered ranges replace the memory of the ELF. A range that covers the whole RAM of the device, not only what one build uses, stays valid for later builds.
+
+## Firmware path of one computer (2026-12-29, [DEV-DEC-146](../development/DECISIONS.md))
+
+`elf` in an ECU file is the default path for everybody. Who builds in another folder chooses it under **ECU setup > This computer**. It is stored in `canexus/local/firmware.toml`, which Git does not see:
+
+```toml
+schema_version = 1
+
+[elf]
+"build/motor.elf" = "/home/anna/out/motor.elf"
+```
+
+- The key is the path in the project. The value is absolute, or relative to `canexus.toml` for a file in the project folder.
+- Signals, pages and recordings keep the path of the project. Only the file that is read and watched is another one.
+- The choice applies at once and needs no save. Unsaved changes stay. A running measurement connects again and checks the ECU for the other firmware.
+- An unusable file or entry gives the warning `local-firmware`, and the path of the project is used. CANexus does not overwrite a file that it cannot read.
+
 ## Dynamic DAQ defaults per ECU (2026-12-21, [DEV-DEC-056](../development/DECISIONS.md))
 
-The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Variables outside every range are not measured. The measured signal list is not stored here: it follows the XCP signals shown in the project's plots and value displays. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.
+The optional `[daq]` table of an ECU fragment is interpreted (schema version 1, unknown keys rejected): `event` (default ECU event channel; without it, variables without their own rate are polled, [DEV-DEC-072](../development/DECISIONS.md); never guessed), `prescaler` (1–255, default 1), `start` (`"manual"` default or `"with_measurement"`), `ieee754` and `timestamp` (target representation, default false), and up to 8 `[[daq.ranges]]` readable address ranges (`elf_start`, `length` > 0, optional `extension`, and `ecu_start`, required when the ELF address exceeds 32 bits). Without ranges, the writable memory of the ELF is measured ([rules](#values-that-follow-the-firmware-2026-12-29-dev-dec-145)); with them, variables outside every range are not measured. The measured signal list is not stored here: it follows the XCP signals shown in the project's plots and value displays. TX authorization remains runtime-only and is never stored; since [DEV-DEC-057](../development/DECISIONS.md) the ECU definition itself authorizes XCP and FREE_DAQ on its route.
 
 Per-signal rates ([DEV-DEC-059](../development/DECISIONS.md)): up to 32 `[[daq.events]]` name the ECU event channels offered as rates (the ECUs tab can take them from the A2L `IF_DATA XCP` `EVENT` blocks) (`id` 0–65535, unique; `name`, non-empty display text that does not change ECU behavior), and `[daq.rates]` maps up to 256 qualified signal paths (`scope::root.member[index]`, as shown in the Symbol Explorer) to an event id. Signals without an entry use `event`; if that is missing too, they are read by polling (SHORT_UPLOAD, at most every 100 ms). A rate entry may name a signal that is not currently shown; it is kept. Each event in use becomes one dynamic DAQ list; at most 8 can be in use at once per ECU.
 

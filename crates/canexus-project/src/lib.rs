@@ -23,6 +23,7 @@ pub mod generator_sequence;
 mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
+mod local_firmware;
 #[cfg(any(test, feature = "merge-test"))]
 pub mod merge_test;
 pub mod objects;
@@ -70,6 +71,8 @@ pub use elf_artifact::{
 };
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
+pub use local_firmware::set_local_elf;
+use local_firmware::LocalFirmware;
 pub use page_storage::new_workspace_id;
 pub use parse::{
     parse_definition, valid_channel_name, validate_channel_definitions, DATA_BITRATE_RANGE,
@@ -243,6 +246,9 @@ pub struct ResolvedResource {
     pub expression: String,
     /// Absolute, lexically normalized path.
     pub path: PathBuf,
+    /// Whether the path is one of this computer ([`set_local_elf`]) instead
+    /// of the one that `expression` names.
+    pub personal: bool,
     /// Existence check result at load time.
     pub status: ResourceStatus,
     /// Metadata revision observed together with the load-time status.
@@ -254,7 +260,7 @@ impl ResolvedResource {
     /// copy of the project does not contain it (REQ-PROJ-008).
     #[must_use]
     pub fn is_outside(&self, instance: &ProjectInstance) -> bool {
-        !self.path.starts_with(instance.context().project_dir())
+        !self.personal && !self.path.starts_with(instance.context().project_dir())
     }
 }
 
@@ -371,7 +377,7 @@ pub fn resolve_resources(
     instance: &ProjectInstance,
     definition: &ProjectDefinition,
 ) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
-    resolve_lists(instance, &definition.resources)
+    resolve_lists(instance, &definition.resources, &LocalFirmware::default())
 }
 
 fn resource_status_error(status: ResourceStatus) -> Option<(DiagnosticCode, &'static str)> {
@@ -386,6 +392,7 @@ fn resource_status_error(status: ResourceStatus) -> Option<(DiagnosticCode, &'st
 fn resolve_lists(
     instance: &ProjectInstance,
     resources: &std::collections::BTreeMap<ResourceKind, Vec<String>>,
+    local: &LocalFirmware,
 ) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
     let mut resolved = Vec::new();
     let mut diagnostics = Vec::new();
@@ -407,6 +414,17 @@ fn resolve_lists(
                     continue;
                 }
             };
+            let own = (kind == ResourceKind::Elf)
+                .then(|| local.path(instance, expression))
+                .flatten();
+            let (path, personal) = match own {
+                Some(Ok(own)) => (own, true),
+                Some(Err(problem)) => {
+                    diagnostics.push(problem);
+                    (path, false)
+                }
+                None => (path, false),
+            };
             let revision = ProjectInput::new(path.clone()).revision();
             let status = revision.status();
             if let Some((code, text)) = resource_status_error(status) {
@@ -414,7 +432,11 @@ fn resolve_lists(
                     Severity::Error,
                     code,
                     key_path,
-                    format!("`{expression}`: {text}"),
+                    if personal {
+                        format!("`{expression}`: {text}: {}", path.display())
+                    } else {
+                        format!("`{expression}`: {text}")
+                    },
                 ));
             }
             resolved.push(ResolvedResource {
@@ -422,6 +444,7 @@ fn resolve_lists(
                 index,
                 expression: expression.clone(),
                 path,
+                personal,
                 status,
                 revision,
             });
@@ -536,7 +559,9 @@ fn resolve_definition(
         &instance,
         lists.entry(ResourceKind::Dbc).or_default(),
     ));
-    let (resources, resource_diagnostics) = resolve_lists(&instance, &lists);
+    let (local, local_problems) = LocalFirmware::load(project_file);
+    diagnostics.extend(local_problems);
+    let (resources, resource_diagnostics) = resolve_lists(&instance, &lists, &local);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {
         objects,

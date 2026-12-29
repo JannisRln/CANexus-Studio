@@ -5,6 +5,8 @@
 mod address_names;
 mod array;
 mod blocks;
+#[cfg(test)]
+mod builds_tests;
 pub(crate) mod calibration;
 pub(crate) mod conversion_dialog;
 mod dynamic;

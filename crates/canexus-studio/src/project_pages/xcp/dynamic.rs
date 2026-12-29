@@ -311,7 +311,7 @@ pub(super) enum Build {
 
 /// Why a plan could not be prepared.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Problem {
+pub(super) enum Problem {
     Unreadable(Vec<Selection>),
     Other(String),
 }
@@ -407,7 +407,7 @@ impl Key {
             .map_err(|error| format!("Conversions of the project: {error:?}"))
     }
 
-    fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, Problem> {
+    pub(super) fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, Problem> {
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF load: {e:?}"))?;

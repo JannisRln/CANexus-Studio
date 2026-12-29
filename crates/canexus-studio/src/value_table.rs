@@ -1174,7 +1174,10 @@ fn edit_cells(
             "Read-only"
         };
         cell(ui, columns.edit, false, |ui| {
-            text(ui, egui::RichText::new(label).weak());
+            let response = text(ui, egui::RichText::new(label).weak());
+            if let Some(reason) = &entry.blocked {
+                response.on_hover_text(reason);
+            }
         });
         if columns.edit_physical > 0.0 {
             cell(ui, columns.edit_physical, false, |_| {});
