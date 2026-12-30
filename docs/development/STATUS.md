@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-032 — Measurement cursors for all plots (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the cursors A and B in `signals.rs` and `plot.rs`. REQ-WORK-006.
+- Added: [In all plots](DEV-032-signal-explorer-plot.md#one-time-in-all-plots-2026-12-30) makes the cursors A and B the same in all Graphics widgets.
+- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): two Graphics widgets measure at the same A and B, dragged in the second one. Not checked: native Windows use.
+
 ## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `232954ec`; PR #685. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`; `inspector_diff.rs`. REQ-WORK-006 (partial), REQ-VIEW-007, REQ-TRACE-036, REQ-TRACE-037.

@@ -811,7 +811,11 @@ pub struct PlotState {
     cursor_t: Option<f64>,
     /// Time under the pointer in another plot.
     pub(crate) shared_t: Option<f64>,
-    measurement: Option<(f64, f64)>,
+    /// Measurement cursors A and B.
+    pub(crate) measurement: Option<(f64, f64)>,
+    /// The cursors A and B are the same in all plots; `None` for a plot that
+    /// is on its own.
+    pub(crate) common_measurement: Option<bool>,
     data_generation: Option<u64>,
     pinned_t: Option<f64>,
     pinned_event: Option<RawEventId>,
@@ -851,6 +855,7 @@ impl Default for PlotState {
             cursor_t: None,
             shared_t: None,
             measurement: None,
+            common_measurement: None,
             data_generation: None,
             pinned_t: None,
             pinned_event: None,
@@ -1766,6 +1771,10 @@ impl PlotState {
                     *b = previous;
                 }
                 ui.monospace(format!("Δt (B − A): {} s", format_value(*b - *a)));
+                if let Some(common) = &mut self.common_measurement {
+                    ds::checkbox(ui, common, "In all plots")
+                        .on_hover_text("Measure at the same A and B in all Graphics widgets");
+                }
                 ui.weak("Drag A and B in the plot");
             });
         }
