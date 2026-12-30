@@ -809,6 +809,8 @@ pub struct PlotState {
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
+    /// Time under the pointer in another plot.
+    pub(crate) shared_t: Option<f64>,
     measurement: Option<(f64, f64)>,
     data_generation: Option<u64>,
     pinned_t: Option<f64>,
@@ -847,6 +849,7 @@ impl Default for PlotState {
             overview_grab: None,
             view: None,
             cursor_t: None,
+            shared_t: None,
             measurement: None,
             data_generation: None,
             pinned_t: None,
@@ -880,6 +883,19 @@ impl PlotState {
     /// True once after the "+ Signal" button was pressed.
     pub(crate) fn take_add_request(&mut self) -> bool {
         std::mem::take(&mut self.add_requested)
+    }
+
+    /// Time shown for the pointer in this plot, for the other plots.
+    pub(crate) fn pointer_time(&self) -> Option<f64> {
+        self.cursor_t.map(|time| self.pinned_t.unwrap_or(time))
+    }
+
+    /// Time of the values in the legend, `None` for the latest ones.
+    fn shown_time(&self, view: (f64, f64)) -> Option<f64> {
+        let shared = self
+            .shared_t
+            .filter(|time| (view.0..=view.1).contains(time));
+        self.pinned_t.or(self.cursor_t).or(shared)
     }
 
     /// The signal whose drag out of the legend started since the last call.
@@ -1721,10 +1737,9 @@ impl PlotState {
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
-            (
-                capture(state, self, self.pinned_t.or(self.cursor_t)),
-                data_extent(state, self),
-            )
+            let extent = data_extent(state, self);
+            let time = self.shown_time(self.resolve_view(extent));
+            (capture(state, self, time), extent)
         });
         let frame = captured.into_frame(width as usize);
         let window_text = format!("Window: {} s", format_value(frame.view.1 - frame.view.0));
@@ -1857,14 +1872,7 @@ impl PlotState {
                 self.active = Some(id);
             }
         }
-        paint(
-            ui,
-            plot,
-            outer,
-            &frame,
-            self,
-            self.pinned_t.or(self.cursor_t),
-        );
+        paint(ui, plot, outer, &frame, self, self.shown_time(frame.view));
         if let Some(PlotDrag::Area(start)) = &self.drag {
             if let Some(pos) = response.interact_pointer_pos() {
                 let area = Rect::from_two_pos(*start, pos).intersect(plot);
@@ -1957,8 +1965,9 @@ impl PlotState {
                     });
                 }
                 legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
-                    ui.weak("Value")
-                        .on_hover_text("At the pointer or pinned cursor, otherwise the latest");
+                    ui.weak("Value").on_hover_text(
+                        "At the pointer in any plot or at the pinned cursor, otherwise the latest",
+                    );
                 });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(title).weak()).truncate())

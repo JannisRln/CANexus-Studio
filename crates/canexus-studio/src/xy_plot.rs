@@ -136,6 +136,8 @@ struct Pair {
     x: f64,
     y: f64,
     t: f64,
+    /// Time of the next Y sample.
+    until: f64,
     /// Time to the nearest X sample.
     apart: f64,
     /// Nothing leads here from the pair before.
@@ -197,6 +199,13 @@ fn pair(x: &[Reading], y: &[Reading], pairing: Pairing, max_gap: f64) -> Pairs {
     let mut broken = true;
     let mut last: Option<Reading> = None;
     for &sample in y {
+        if let Some(pair) = pairs
+            .points
+            .last_mut()
+            .filter(|pair| pair.until.is_infinite())
+        {
+            pair.until = sample.t;
+        }
         while x.get(next).is_some_and(|x| x.t <= sample.t) {
             next += 1;
         }
@@ -219,6 +228,7 @@ fn pair(x: &[Reading], y: &[Reading], pairing: Pairing, max_gap: f64) -> Pairs {
                     x: value,
                     y: sample.value,
                     t: sample.t,
+                    until: f64::INFINITY,
                     apart,
                     broken,
                     event: sample.event,
@@ -251,6 +261,15 @@ struct Curve {
     readings: Vec<Reading>,
     /// Older samples of the shown time are no longer in memory.
     cut: bool,
+}
+
+impl Pairs {
+    /// The pair that holds at a time.
+    fn at(&self, time: f64) -> Option<&Pair> {
+        let next = self.points.partition_point(|pair| pair.t <= time);
+        let pair = self.points.get(next.checked_sub(1)?)?;
+        (time < pair.until).then_some(pair)
+    }
 }
 
 impl Curve {
@@ -339,6 +358,8 @@ pub(crate) struct Actions {
     /// New signal of the X axis.
     pub(crate) x: Option<SignalKey>,
     pub(crate) inspect: Option<(u64, RawEventId)>,
+    /// Time of the point under the pointer.
+    pub(crate) pointer: Option<f64>,
 }
 
 fn range(values: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
@@ -372,6 +393,7 @@ pub(crate) fn show(
     keys: &[SignalKey],
     state: &mut XyState,
     time: &mut PlotState,
+    shared: Option<f64>,
 ) -> Actions {
     design_system::native_scope(ui, |ui| {
         let mut actions = Actions::default();
@@ -418,8 +440,12 @@ pub(crate) fn show(
             );
             return actions;
         }
-        if let Some(event) = drawing(ui, &x, &curves, &pairs, state) {
-            actions.inspect = Some((generation, event));
+        if let Some((hit, inspect)) = drawing(ui, &x, &curves, &pairs, state, shared) {
+            actions.pointer = Some(hit.t);
+            actions.inspect = hit
+                .event
+                .filter(|_| inspect)
+                .map(|event| (generation, event));
         }
         actions
     })
@@ -644,14 +670,16 @@ impl Axes {
     }
 }
 
-/// Draws the points. Returns the sample the user wants to see in the Trace.
+/// Draws the points, with marks at the `shared` time. Returns the point under
+/// the pointer and whether the user wants to see it in the Trace.
 fn drawing(
     ui: &mut egui::Ui,
     x: &Curve,
     curves: &[Curve],
     pairs: &[Pairs],
     state: &mut XyState,
-) -> Option<RawEventId> {
+    shared: Option<f64>,
+) -> Option<(Pair, bool)> {
     let outer = ui.available_rect_before_wrap();
     let plot = Rect::from_min_max(
         outer.min + egui::vec2(LEFT, 4.0),
@@ -751,11 +779,24 @@ fn drawing(
             }
         }
     }
+    let ring = Stroke::new(2.0, tokens.on_surface);
+    if let Some(time) = shared {
+        for (lane, members) in lanes.iter().enumerate() {
+            let area = axes.lanes[lane].0;
+            let painter = painter.with_clip_rect(area);
+            for pair in members.iter().filter_map(|&index| pairs[index].at(time)) {
+                painter.circle_stroke(axes.point(lane, pair.x, pair.y), 7.0, ring);
+            }
+        }
+        let at = Pos2::new(plot.right(), outer.bottom() - 2.0);
+        let font = TypographyRole::MonoSm.font();
+        let text = format!("t = {time:.3} s");
+        painter.text(at, Align2::RIGHT_BOTTOM, text, font, tokens.on_surface);
+    }
     let (lane, index, hit) = nearest(&response, &axes, &lanes, pairs)?;
     let at = axes.point(lane, hit.x, hit.y);
-    let ring = Stroke::new(2.0, tokens.on_surface);
     painter.circle_stroke(at, 7.0, ring);
-    let event = hit.event.filter(|_| response.double_clicked());
+    let inspect = response.double_clicked();
     let y = &curves[index];
     let value =
         |curve: &Curve, value| format!("{} = {} {}", curve.label, format_value(value), curve.unit);
@@ -774,7 +815,7 @@ fn drawing(
         text.push_str("\nDouble-click: show the frame in the Trace");
     }
     response.on_hover_text_at_pointer(text);
-    event
+    Some((hit, inspect))
 }
 
 /// The point under the pointer: its lane, its signal and the pair.
@@ -969,6 +1010,11 @@ mod tests {
         let expected = [(0.0, 1.0), (10.0, 2.0), (10.0, 3.0), (30.0, 4.0)];
         assert_eq!(points(&pairs), expected);
         assert_eq!(pairs.apart, 0.5);
+        let y_at = |time| pairs.at(time).map(|pair| pair.y);
+        assert_eq!(
+            [0.1, 0.25, 1.4, 9.0].map(y_at),
+            [None, Some(1.0), Some(2.0), Some(4.0)]
+        );
     }
 
     #[test]
@@ -980,6 +1026,8 @@ mod tests {
             assert_eq!(pairs.points.len(), 2, "{pairing:?}");
             assert!(pairs.points[1].broken);
             assert_eq!(pairs.left_out, 2);
+            assert!(pairs.at(2.9).is_some());
+            assert!(pairs.at(3.1).is_none(), "left out");
         }
         // An unusable X or Y value is a gap as well.
         let x = on_clock(1, &[(0.0, 0.0), (1.0, f64::NAN), (2.0, 2.0)]);

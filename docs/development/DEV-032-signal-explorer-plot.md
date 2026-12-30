@@ -80,6 +80,20 @@ REQ-VIEW-004; [DEV-DEC-172](DECISIONS.md). The widget **XY Plot** draws signals 
 
 Signals and rules are saved in the project; time range and line are personal. If a signal arrives on several channels, one of them is drawn; a binding to a channel chooses it.
 
-Not included: cursors shared with Graphics, measured values of an area, and a selection of points.
+Not included: measured values of an area, and a selection of points.
 
 Code: `xy_plot.rs`. Tests: `xy_plot::tests`, `an_xy_plot_draws_the_other_signals_over_the_first`.
+
+## One time in all plots (2026-12-30)
+
+REQ-WORK-006 (partial). While the pointer is in a Graphics widget, all other visible plots show the same time, also those in other windows:
+
+- Graphics draws its cursor there, and its legend shows the values of that time. A plot that does not show this time keeps its latest values, and one with a pinned cursor keeps that.
+- The XY Plot marks the point that holds at this time in each area. It marks none where the pair was left out.
+- A point under the pointer in an XY Plot gives its time to the other plots in the same way.
+
+With a pinned cursor, the others follow the pinned time while the pointer is in that plot. When the pointer leaves, they show the latest values again. All plots use the one time axis of the signal store; samples of several clocks are named in the plot as before.
+
+Not included: the measurement cursors A and B and the visible time range stay with their plot.
+
+Code: `ProjectGraphics::pointer` in `signals.rs`. Test: `plots_show_the_time_under_the_pointer_of_another_plot`.
