@@ -15,6 +15,26 @@ ADR-013/014 and accepted REQ-UX-015/016/017/019/023/025/026/027 govern the desig
 - Graphics/Numeric use the explicit destination widget, not the Explorer's currently chosen target; the keyboard batch action uses the existing target selector. The new drop zone, status and action use the common native V2 component APIs. Existing portable Graphics configuration capture remains the only persistence route.
 - No new global theme, design tokens, docking implementation, storage format or public plugin ABI. #379 owns the actual mandatory Craft-next host/RootEnv cutover. Until that is merged, use the shared native compatibility adapters inside the qualified current host; reconcile the targeted registry/body hunks with #377/#379.
 
+## Frame Difference (2026-12-29)
+
+REQ-TRACE-055, [DEV-DEC-165](DECISIONS.md). The widget **Frame Difference** (`builtin.trace_difference`) compares two frames of the same message: the comparison reference of a Trace and its selected frame. It can be docked, detached and added several times like the Inspector.
+
+- **Source** is the same choice as in the Inspector: the Trace of the last selection on the page, or a fixed one. So it moves with the selection, together with the Inspector.
+- The reference is set in the widget, in the row menu of the Trace or in the Inspector, and is the one of the column "vs Reference". In the Fixed view the selected message always shows its newest frame.
+- It shows sequence, time and the time between both, the bytes below each other, and the signals with both values and the difference. Changed values are bold and colored. Unchanged rows of bytes and unchanged signals are hidden until **Show unchanged** is on; the headings always give the number of changes.
+- Since 2026-12-30 a line below the bytes gives the changed bits as a mask, with old and new state of each bit in its tooltip; the tooltip of a signal value gives the raw value (REQ-TRACE-036, REQ-TRACE-037).
+- A signal that only one of the frames has, as with multiplexing, counts as changed; the reason is in the tooltip of the dash.
+- Frames of another source, channel, message, direction or format are not compared.
+- If both frames belong to messages of several frames, the whole messages are compared, no matter which of their frames is selected ([DEV-DEC-170](DECISIONS.md)):
+  - J1939: bytes and signals of two complete transfers with the same PGN, sender and destination. If a transfer is incomplete, only the frames are compared, and the widget says so.
+  - Diagnostics (UDS over ISO-TP): request, answer, decoded value, number of "response pending" and total time of two requests to the same ECU, then the bytes of the request and of the answer. The bytes of SecurityAccess and Authentication are not kept and not shown.
+  - The column "vs Reference" does the same at the last frame of a message; the other frames of the message show a dash.
+- At most 64 rows of bytes are shown; the number of further rows is given.
+- The Inspector keeps the comparison as a section with the same display.
+- Reference and **Show unchanged** are not saved.
+
+`inspector_diff.rs`; tests `signals_of_both_frames_are_compared_by_name`, `messages_of_several_frames_are_compared_as_a_whole`, `diagnostic_requests_are_compared_with_their_answers`, `widgets_with_their_own_settings_can_be_added_twice_to_a_page`. Open: ISO-TP messages that are not UDS.
+
 ## Reference and deviations
 
 Inspected the actual `docs/design/reference-screens/png_live_can_trace_dark/screen.png` (includes a compact Property Inspector) and `png_design_system_showcase/screen.png` and the canonical DESIGN.md/README paths. The current frame property groups retain authoritative observed-frame fields rather than inventing the mockup's cycle/ECU/database values; decoded DBC metadata is still presented through the existing signal section. Full DBC object inspector and editable configuration adapters remain outstanding. Shared component styling is scoped; native visual comparison, keyboard and accessibility qualification are still required. No standalone Inspector-specific reference screen exists in the imported index.

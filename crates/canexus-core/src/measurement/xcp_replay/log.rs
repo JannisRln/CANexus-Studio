@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -177,16 +177,17 @@ impl ContextLog {
 /// which is then left out.
 pub fn load_contexts(run_dir: &Path) -> io::Result<Vec<XcpDaqDecodeContext>> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
-    let path = run_dir.join(CONTEXT_FILE);
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
+    // Opened once: a running recording can delete the file at any time.
+    let mut file = match File::open(run_dir.join(CONTEXT_FILE)) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    if metadata.len() > MAX_CONTEXT_FILE_BYTES {
+    if file.metadata()?.len() > MAX_CONTEXT_FILE_BYTES {
         return Err(invalid("XCP DAQ context companion is too large"));
     }
-    let mut bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let complete = bytes.iter().rposition(|&byte| byte == b'\n');
     let complete = complete.map_or(0, |end| end + 1);
     if complete < bytes.len() {
@@ -270,6 +271,30 @@ mod tests {
             signal: 1,
             place: ContextPlace::At(0x2000, 0),
         }
+    }
+
+    /// The writer of a running recording deletes the file when a context is
+    /// missing. Only on Unix, because on Windows another program that looks at
+    /// the file, like a virus scanner, can get in the way of the many
+    /// deletions.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_deleted_meanwhile_holds_no_contexts() {
+        let dir = Dir::new();
+        let path = dir.0.join(CONTEXT_FILE);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    fs::write(&path, b"").unwrap();
+                    fs::remove_file(&path).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                assert_eq!(load_contexts(&dir.0).unwrap(), []);
+            }
+        });
     }
 
     #[test]

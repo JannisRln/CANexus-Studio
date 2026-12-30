@@ -324,7 +324,7 @@ mod tests {
         fence_gaps(&mut fixed, &[gap(6, 7)]);
         assert!(fixed[0].gap_since_previous);
         assert_eq!(
-            crate::trace_change::row_change(&[], &fixed[0]).text(),
+            crate::trace_change::row_change(&[], None, &fixed[0]).text(),
             "Unknown: history gap since the previous occurrence"
         );
         // Before the previous occurrence, or at its edges: still continuous.
@@ -385,10 +385,10 @@ mod tests {
         rows.reverse();
         assert_eq!(rows[0].previous, Some(&events[4]));
         assert_eq!(
-            crate::trace_change::row_change(&[], &rows[0]).text(),
+            crate::trace_change::row_change(&[], None, &rows[0]).text(),
             "Unknown: history gap since the previous occurrence"
         );
-        assert!(crate::trace_change::row_change(&[], &rows[1]).is_changed());
+        assert!(crate::trace_change::row_change(&[], None, &rows[1]).is_changed());
     }
 
     #[test]

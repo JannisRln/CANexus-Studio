@@ -6,7 +6,12 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::{project_pages, toolbar_icons::ToolbarIcon};
+use crate::{
+    project_pages,
+    toolbar_icons::ToolbarIcon,
+    value_scale::ValueScale,
+    xy_plot::{time_text, Pairing, XyPreferences},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -35,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::signal_store::{Freshness, Sample, Series, SignalHub, StoreState};
 
 /// Shortest and longest visible time span in seconds.
-const MIN_SPAN_S: f64 = 1e-3;
-const MAX_SPAN_S: f64 = 1e6;
+pub(crate) const MIN_SPAN_S: f64 = 1e-3;
+pub(crate) const MAX_SPAN_S: f64 = 1e6;
 const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
 /// Gutter for the Y-axis title and tick labels.
 const LEFT_MARGIN: f32 = 76.0;
@@ -80,7 +85,7 @@ pub struct Point {
 }
 
 /// Whether a sample can be drawn (decoded and finite).
-fn plottable(sample: &Sample) -> bool {
+pub(crate) fn plottable(sample: &Sample) -> bool {
     sample.valid()
         && sample.value().is_finite()
         && sample.t.is_finite()
@@ -89,7 +94,7 @@ fn plottable(sample: &Sample) -> bool {
 
 /// A projected timeline is not a clock correlation. Never join consecutive
 /// samples across a domain, resolution or explicit clock discontinuity.
-fn clock_break(previous: EventTimestamp, next: EventTimestamp) -> bool {
+pub(crate) fn clock_break(previous: EventTimestamp, next: EventTimestamp) -> bool {
     next.delta_ticks(previous).is_none_or(|delta| delta < 0)
 }
 
@@ -503,11 +508,15 @@ pub(crate) struct SignalDisplay {
     pub(crate) hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) y_range: Option<(f64, f64)>,
+    /// Bar and thresholds in a Numeric Display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scale: Option<ValueScale>,
 }
 
 impl SignalDisplay {
     fn valid(self) -> bool {
         self.y_range.is_none_or(|(lo, hi)| valid_y_range(lo, hi))
+            && self.scale.is_none_or(ValueScale::valid)
     }
 }
 
@@ -554,6 +563,14 @@ struct StoredPlot {
     overview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     numeric_precision: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bars: bool,
+    #[serde(default, skip_serializing_if = "Pairing::is_default")]
+    xy_pairing: Pairing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xy_max_gap_ms: Option<u32>,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    xy_line: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<StoredBinding>,
 }
@@ -581,6 +598,10 @@ impl From<PlotPreferences> for StoredPlot {
             legend_columns: value.legend_columns,
             overview: value.overview,
             numeric_precision: value.numeric_precision,
+            bars: value.bars,
+            xy_pairing: value.xy.pairing,
+            xy_max_gap_ms: value.xy.max_gap_ms,
+            xy_line: value.xy.line,
             bindings,
         }
     }
@@ -607,6 +628,12 @@ impl From<StoredPlot> for PlotPreferences {
             legend_columns: value.legend_columns,
             overview: value.overview,
             numeric_precision: value.numeric_precision,
+            bars: value.bars,
+            xy: XyPreferences {
+                pairing: value.xy_pairing,
+                max_gap_ms: value.xy_max_gap_ms,
+                line: value.xy_line,
+            },
             bindings: value
                 .bindings
                 .into_iter()
@@ -631,6 +658,10 @@ pub(crate) struct PlotPreferences {
     pub(crate) overview: bool,
     /// Decimal precision for Numeric Display; absent means automatic formatting.
     pub(crate) numeric_precision: Option<usize>,
+    /// Shows a bar beside each value of a Numeric Display.
+    pub(crate) bars: bool,
+    /// How an XY Plot combines and draws its signals.
+    pub(crate) xy: XyPreferences,
     pub(crate) bindings: Vec<SignalBinding>,
     pub(crate) binding_display: Vec<BindingDisplay>,
 }
@@ -645,6 +676,8 @@ impl Default for PlotPreferences {
             legend_columns: Vec::new(),
             overview: true,
             numeric_precision: None,
+            bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -671,6 +704,7 @@ impl PlotPreferences {
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
             && self.numeric_precision.is_none_or(|digits| digits <= 9)
+            && self.xy.valid()
             && (1..self.legend_columns.len())
                 .all(|end| !self.legend_columns[..end].contains(&self.legend_columns[end]))
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
@@ -775,6 +809,8 @@ pub struct PlotState {
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
+    /// Time under the pointer in another plot.
+    pub(crate) shared_t: Option<f64>,
     measurement: Option<(f64, f64)>,
     data_generation: Option<u64>,
     pinned_t: Option<f64>,
@@ -813,6 +849,7 @@ impl Default for PlotState {
             overview_grab: None,
             view: None,
             cursor_t: None,
+            shared_t: None,
             measurement: None,
             data_generation: None,
             pinned_t: None,
@@ -848,6 +885,19 @@ impl PlotState {
         std::mem::take(&mut self.add_requested)
     }
 
+    /// Time shown for the pointer in this plot, for the other plots.
+    pub(crate) fn pointer_time(&self) -> Option<f64> {
+        self.cursor_t.map(|time| self.pinned_t.unwrap_or(time))
+    }
+
+    /// Time of the values in the legend, `None` for the latest ones.
+    fn shown_time(&self, view: (f64, f64)) -> Option<f64> {
+        let shared = self
+            .shared_t
+            .filter(|time| (view.0..=view.1).contains(time));
+        self.pinned_t.or(self.cursor_t).or(shared)
+    }
+
     /// The signal whose drag out of the legend started since the last call.
     pub(crate) fn take_dragged(&mut self) -> Option<SignalKey> {
         self.dragged.take()
@@ -870,6 +920,7 @@ impl PlotState {
         SignalDisplay {
             hidden: self.hidden.contains(key),
             y_range: self.manual_y.get(key).copied(),
+            scale: None,
         }
     }
 
@@ -920,6 +971,8 @@ impl PlotState {
             legend_columns: self.legend_columns.clone(),
             overview: self.show_overview,
             numeric_precision: None,
+            bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -952,7 +1005,15 @@ impl PlotState {
     /// Moves a pinned cursor only when the exact raw event is retained.
     /// No nearest-time or foreign-clock approximation is allowed. Returns
     /// whether it was.
-    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) -> bool {
+    ///
+    /// With `by_time`, the time of the frame is enough if no sample comes from
+    /// it.
+    pub fn focus_frame(
+        &mut self,
+        hub: &SignalHub,
+        event: &Observed<CanFrame>,
+        by_time: bool,
+    ) -> bool {
         hub.with_state(|state| {
             self.sync_generation(state.data_generation());
             let time = if self.selection.is_some() {
@@ -960,22 +1021,29 @@ impl PlotState {
             } else {
                 state.time_for_event(event)
             };
+            let exact = time.is_some();
+            let time = time.or_else(|| state.time_of_frame(event).filter(|_| by_time));
             if let Some(time) = time {
                 let view = self.resolve_view(data_extent(state, self));
                 let span = view.1 - view.0;
                 self.follow = false;
                 self.view = Some((time - span / 2.0, time + span / 2.0));
                 self.pinned_t = Some(time);
-                self.pinned_event = Some(event.id);
-                self.link_status = Some(format!(
-                    "Linked raw source {} / sequence {}",
-                    event.id.source.get(),
-                    event.id.sequence
-                ));
+                self.pinned_event = exact.then_some(event.id);
+                let (source, sequence) = (event.id.source.get(), event.id.sequence);
+                self.link_status = Some(if exact {
+                    format!("Linked raw source {source} / sequence {sequence}")
+                } else {
+                    format!("Time of raw source {source} / sequence {sequence}; no sample of it")
+                });
             } else {
                 self.pinned_t = None;
                 self.pinned_event = None;
-                self.link_status = Some("Exact decoded sample is not retained.".to_owned());
+                self.link_status = Some(if by_time {
+                    "The time of this frame is not known in this plot.".to_owned()
+                } else {
+                    "Exact decoded sample is not retained.".to_owned()
+                });
             }
             time.is_some()
         })
@@ -1122,6 +1190,43 @@ pub struct LegendEntry {
     pub evicted: u64,
     /// Latest value freshness.
     pub freshness: Freshness,
+    /// How the shown value belongs to the cursor, `None` for the latest one.
+    at_cursor: Option<AtCursor>,
+}
+
+/// A value is held from its sample to the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AtCursor {
+    /// Time from the sample to the cursor.
+    age: f64,
+    /// Time from the cursor to the next sample.
+    next: Option<f64>,
+    /// Another sample was due before the cursor.
+    late: bool,
+}
+
+impl AtCursor {
+    fn new(state: &StoreState, series: &Series, sample: &Sample, cursor: f64) -> Self {
+        let samples = series.samples();
+        let next = samples.partition_point(|sample| sample.t <= cursor);
+        let age = cursor - sample.t;
+        Self {
+            age,
+            next: samples.get(next).map(|sample| sample.t - cursor),
+            late: age > state.update_deadline(&series.meta.key),
+        }
+    }
+
+    fn text(self) -> String {
+        let next = self.next.map_or_else(
+            || "no later one yet".to_owned(),
+            |next| format!("next one {} after it", time_text(next)),
+        );
+        format!(
+            "Value of the last sample, {} before the cursor; {next}",
+            time_text(self.age)
+        )
+    }
 }
 
 /// One plotted series: the same signal may arrive on several buses.
@@ -1381,6 +1486,9 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             ),
             sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
             timestamp: shown.map(|sample| (sample.observation.timestamp, sample.t)),
+            at_cursor: shown
+                .zip(cursor.filter(|_| plot.pinned_event.is_none()))
+                .map(|(sample, cursor)| AtCursor::new(state, series, sample, cursor)),
             samples: series.len(),
             invalid: series.invalid(),
             evicted: series.evicted(),
@@ -1436,6 +1544,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             } else {
                 Freshness::Unavailable
             },
+            at_cursor: None,
         });
     }
     let place = |key: &SignalKey| {
@@ -1669,10 +1778,9 @@ impl PlotState {
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
-            (
-                capture(state, self, self.pinned_t.or(self.cursor_t)),
-                data_extent(state, self),
-            )
+            let extent = data_extent(state, self);
+            let time = self.shown_time(self.resolve_view(extent));
+            (capture(state, self, time), extent)
         });
         let frame = captured.into_frame(width as usize);
         let window_text = format!("Window: {} s", format_value(frame.view.1 - frame.view.0));
@@ -1805,14 +1913,7 @@ impl PlotState {
                 self.active = Some(id);
             }
         }
-        paint(
-            ui,
-            plot,
-            outer,
-            &frame,
-            self,
-            self.pinned_t.or(self.cursor_t),
-        );
+        paint(ui, plot, outer, &frame, self, self.shown_time(frame.view));
         if let Some(PlotDrag::Area(start)) = &self.drag {
             if let Some(pos) = response.interact_pointer_pos() {
                 let area = Rect::from_two_pos(*start, pos).intersect(plot);
@@ -1905,8 +2006,9 @@ impl PlotState {
                     });
                 }
                 legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
-                    ui.weak("Value")
-                        .on_hover_text("At the pointer or pinned cursor, otherwise the latest");
+                    ui.weak("Value").on_hover_text(
+                        "At the pointer in any plot or at the pinned cursor, otherwise the latest",
+                    );
                 });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(title).weak()).truncate())
@@ -1968,6 +2070,9 @@ impl PlotState {
             if let Some((timestamp, time)) = entry.timestamp {
                 ui.weak(format!("Sample {} s", format_value(time)));
                 ui.weak(clock_text(timestamp));
+            }
+            if let Some(at) = entry.at_cursor {
+                ui.weak(at.text());
             }
             if entry.evicted > 0 {
                 ui.weak(format!("{} older samples evicted", entry.evicted));
@@ -2648,7 +2753,7 @@ fn x_to_time(x: f32, view: (f64, f64), area: Rect) -> f64 {
 
 /// Zooms a value range around `anchor` (0 = bottom, 1 = top), or `None` when
 /// the result would exceed the precision or range of `f64`.
-fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f64)> {
+pub(crate) fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f64)> {
     let anchor = anchor.clamp(0.0, 1.0);
     let span = (hi - lo) * (-f64::from(scroll) * 0.0015).exp();
     let at = lo + (hi - lo) * anchor;
@@ -2708,7 +2813,16 @@ fn legend_warning(entry: &LegendEntry, measuring: bool) -> Option<String> {
     if let Some(left_out) = left_out.filter(|_| measuring) {
         return Some(format!("Not measured: {}", left_out.reason()));
     }
+    // Whether values arrive now says nothing about an earlier one.
     match entry.freshness {
+        _ if entry.at_cursor.is_some() => {
+            reasons.extend(entry.at_cursor.filter(|at| at.late).map(|at| {
+                format!(
+                    "No sample here: the value is {} older than the cursor",
+                    time_text(at.age)
+                )
+            }));
+        }
         Freshness::Stale => reasons.push("Stale".to_owned()),
         // After a measurement was stopped that is expected.
         Freshness::Unavailable
@@ -2768,12 +2882,12 @@ fn color_key(ui: &mut egui::Ui, color: Color32, visible: bool, name: &str) -> eg
 }
 
 /// Checks a physical axis without accepting non-finite or overflowing spans.
-fn valid_y_range(lo: f64, hi: f64) -> bool {
+pub(crate) fn valid_y_range(lo: f64, hi: f64) -> bool {
     lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
 }
 
 /// Gives constant traces a finite, non-zero range without changing sample values.
-fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
+pub(crate) fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
     if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
         let pad = (lo.abs() * 0.05).max(0.5);
         lo -= pad;
@@ -2783,7 +2897,7 @@ fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
 }
 
 /// Bounds off-screen coordinates before conversion to the native painter's f32.
-fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
+pub(crate) fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
     ((value - lo) / (hi - lo)).clamp(-4096.0, 4096.0) as f32
 }
 
@@ -2819,7 +2933,7 @@ fn value_area(area: Rect) -> Rect {
 
 /// Tick values with labels for one Y scale: round steps about `spacing` points
 /// apart, or both ends when the scale is too short for a round step.
-fn y_ticks(lo: f64, hi: f64, height: f32, spacing: f32) -> Vec<(f64, String)> {
+pub(crate) fn y_ticks(lo: f64, hi: f64, height: f32, spacing: f32) -> Vec<(f64, String)> {
     let step = nice_step((hi - lo) / f64::from(height / spacing).max(1.0));
     let first = (lo / step).ceil();
     let last = (hi / step).floor();
@@ -3012,13 +3126,16 @@ fn paint(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
             stroke,
         );
-        painter.text(
-            Pos2::new(x + 4.0, plot.top() + 2.0),
-            Align2::LEFT_TOP,
-            format!("t = {t:.3} s"),
-            font,
-            visuals.text_color(),
-        );
+        let text = format!("t = {t:.3} s");
+        let text = painter.layout_no_wrap(text, font, visuals.text_color());
+        let right = x + 4.0 + text.size().x <= outer.right();
+        let left = if right {
+            x + 4.0
+        } else {
+            x - 4.0 - text.size().x
+        };
+        let at = Pos2::new(left, plot.top() + 2.0);
+        painter.galley(at, text, visuals.text_color());
     }
 }
 
@@ -3806,6 +3923,18 @@ mod tests {
                 id.get()
             )
         );
+        let at = frame.legend[0].at_cursor.unwrap();
+        assert!(!at.late && at.age >= 0.0 && at.next.is_some(), "{at:?}");
+        assert_eq!(legend_warning(&frame.legend[0], true), None);
+        // Behind the last sample its value is old, however fresh the signal is.
+        let frame = build_frame(&state, &plot, 50, Some(1000.0));
+        let late = legend_warning(&frame.legend[0], true).unwrap();
+        assert!(late.starts_with("No sample here: the value is "), "{late}");
+        assert!(frame.legend[0]
+            .at_cursor
+            .unwrap()
+            .text()
+            .ends_with("no later one yet"));
         // Without a cursor the latest value is shown; fresh data is not stale.
         let frame = build_frame(&state, &plot, 50, None);
         assert_eq!(frame.legend[0].readout, "9 %");
@@ -3927,6 +4056,14 @@ mod tests {
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-5.0, 100.0)),
+            scale: Some(ValueScale {
+                from: 0.0,
+                to: 200.0,
+                error_below: None,
+                warning_below: None,
+                warning_above: Some(130.0),
+                error_above: Some(180.0),
+            }),
         };
         let preferences = PlotPreferences {
             bindings: vec![signal("Speed"), signal("Torque")],
@@ -3964,6 +4101,8 @@ mod tests {
             legend_columns: vec![LegendColumn::Mean],
             overview: false,
             numeric_precision: None,
+            bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         };
@@ -4086,10 +4225,20 @@ mod tests {
         let replay_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
         assert_eq!(replay_frame.measurements[0].statistics, Some(live_stats));
         let event = frame(356);
-        plot.focus_frame(&hub, &event);
+        plot.focus_frame(&hub, &event, false);
         assert_eq!(plot.pinned_event, Some(event.id));
         let linked = hub.with_state(|state| build_frame(state, &plot, 20, plot.pinned_t));
         assert_eq!(linked.legend[0].sample.map(|(id, _)| id), Some(event.id));
+        // Another message at the same time has no sample here, only a time.
+        let time = plot.pinned_t.unwrap();
+        let mut other = event;
+        let id = canexus_core::can::CanId::standard(0x7).unwrap();
+        other.value = canexus_core::can::CanFrame::new(id, event.value.flags(), 0, &[]).unwrap();
+        assert!(!plot.focus_frame(&hub, &other, false));
+        assert_eq!(plot.pinned_t, None);
+        assert!(plot.focus_frame(&hub, &other, true));
+        assert!((plot.pinned_t.unwrap() - time).abs() < 1e-9);
+        assert_eq!(plot.pinned_event, None);
         assert_eq!(hub.counters().queue_dropped_frames, 0);
     }
 }

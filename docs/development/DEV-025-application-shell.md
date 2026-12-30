@@ -54,7 +54,13 @@ REQ-CMD-001/003 (partial), REQ-CMD-002 (stable names), REQ-CMD-005; [DEV-DEC-153
 - A key runs the same checked command as the menu. Without effect it says why. Behind a dialog only commands that stop something run. While the user types, a text field keeps its Ctrl keys except those that save or stop.
 - The local settings file keeps only the differences, by the stable name of the command, for example `"commands": {"keys": {"recording.start": "Ctrl+Shift+R"}}`. Nothing is written to the project.
 
-Not included: keys for plugin commands, for pages and for views, shared presets in the project.
+Not included: keys for plugin commands and for views, shared presets in the project.
+
+### Commands for pages (2026-12-30)
+
+REQ-CMD-001. **Next page**, **Previous page** and **Page 1** to **Page 9** show a page of the main window. They have no key at first, can get one like every command, and can be steps of a macro. The number is the place in the page strip, so the same keys work in every project; after moving a page, its number is another one. After the last page comes the first. Pages in windows of their own are not counted. The command palette lists the pages by their names, with the key.
+
+Code: `page_for` in `project_pages.rs`. Test: `pages_are_shown_by_place_and_by_direction`.
 
 Code: `keymap.rs`, `keymap/editor.rs`. Tests: `keymap::tests`, `keymap::editor::tests`, `changed_keys_are_kept_with_the_other_settings`, `a_changed_key_runs_its_command_and_the_start_page_only_opens_projects`.
 
@@ -68,6 +74,26 @@ REQ-CMD-004, REQ-CMD-001 (partial); [DEV-DEC-154](DECISIONS.md). A macro runs co
 - The Write Console logs the start, every command with its step, skipped steps, the end and the reason for ending early (source "Macro").
 - Limits: 32 macros, 64 steps, one hour for one wait. Macros are local settings: `{"name": "Short recording", "steps": [{"run": "measurement.start"}, {"wait_ms": 3000}]}`.
 
-Not included: conditions and repetition (a [Python script](DEV-042-script-engine.md) or a [trigger](DEV-041-desktop-trigger-panel.md) does that), commands with arguments, plugin commands, shared macros in the project.
+Not included: conditions and repetition (a [Python script](DEV-042-script-engine.md) or a [trigger](DEV-041-desktop-trigger-panel.md) does that), commands with arguments, plugin commands.
 
 Code: `macros.rs`, `macros/editor.rs`, `advance_macro` in `main.rs`. Tests: `macros::tests`, `a_macro_has_a_key_like_a_command`, `a_macro_runs_commands_of_two_modules_in_order_and_logs_them`, `a_stop_by_the_user_also_ends_the_macro`, `a_macro_waits_behind_a_dialog_and_does_not_start_with_an_unknown_command`.
+
+### Macros of the project (2026-12-30)
+
+REQ-CMD-005; [DEV-DEC-171](DECISIONS.md). In Tools > Macros the arrow behind an own macro puts a copy into the project, or replaces the one of the project with the same name. The menu then lists **In the project** and **On this computer** separately. The command palette shows the macros of the project with "(project)".
+
+- A click starts the macro, with the same checks for every step as for an own one. Opening a project never starts one. The tooltip lists the steps.
+- A key is never shared. **Copy macro** opens the settings with an own copy, to change it or give it a key.
+- Like every change of the project, sharing and deleting are written with **Save Project**, also during a measurement, and undone by discarding the changes.
+- A macro that cannot be read stays in the menu with the reason and does not keep the project from opening. One with a command that this version does not have is refused before its first step.
+
+Each macro is one file, `canexus/macros/<id>.toml`, at most 64 per project. `[discovery]` can name other folders with the key `macros`. Example:
+
+```toml
+schema_version = 1
+id = "short-recording"
+name = "Short recording"
+steps = [{ run = "measurement.start" }, { wait_ms = 3000 }, { run = "measurement.stop" }]
+```
+
+Code: `macros/shared.rs`, `macro_menu` in `main.rs`. Tests: `macros::shared::tests`, `a_macro_of_the_project_runs_with_the_same_checks_and_can_be_copied`.

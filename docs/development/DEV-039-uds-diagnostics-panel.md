@@ -75,7 +75,10 @@ source sequence gaps, invalid continuation and timeout invalidate partial
 messages. A new capture creates new state. Only the latest 4096 segmented
 completion labels are retained, keyed by raw identity and channel. Earlier
 rows retain frame-level hints. No additional
-payload copies are retained in the label history.
+payload copies are retained in the label history. The history of exchanges
+keeps request and answer as long as the exchange itself, except those of
+SecurityAccess and Authentication. Its limit of 65 536 frames bounds them to
+4 MiB.
 
 For the hardware-free Linux check, build the native mock as in CI and run
 `CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so" cargo test --locked -p canexus-studio uds_listen_only_hardware_trace -- --ignored`.

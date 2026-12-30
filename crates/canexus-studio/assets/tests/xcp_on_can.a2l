@@ -1,0 +1,77 @@
+ASAP2_VERSION 1 71
+/begin PROJECT test "Synthetic file: XCP on CAN with two routes"
+  /begin MODULE ecu ""
+    /begin A2ML
+      block "IF_DATA" taggedunion if_data {
+        "XCP" struct {
+          taggedstruct {
+            block "DAQ" struct {
+              enum { "STATIC" = 0, "DYNAMIC" = 1 };
+              taggedstruct {
+                (block "EVENT" struct {
+                  char[101];
+                  char[9];
+                  uint;
+                  enum { "DAQ" = 1, "STIM" = 2, "DAQ_STIM" = 3 };
+                  uchar;
+                  uchar;
+                  uchar;
+                  uchar;
+                })*;
+              };
+            };
+            (block "XCP_ON_CAN" struct {
+              struct {
+                uint;
+                taggedstruct {
+                  "CAN_ID_BROADCAST" ulong;
+                  "CAN_ID_MASTER" ulong;
+                  "CAN_ID_SLAVE" ulong;
+                  "BAUDRATE" ulong;
+                  block "CAN_FD" struct {
+                    taggedstruct { "MAX_DLC" uint; };
+                  };
+                };
+              };
+              taggedstruct {
+                "TRANSPORT_LAYER_INSTANCE" char[101];
+              };
+            })*;
+          };
+        };
+      };
+    /end A2ML
+    /begin IF_DATA XCP
+      /begin DAQ
+        DYNAMIC
+        /begin EVENT
+          "1 ms task" "1ms" 2 DAQ 1 1 6 5
+        /end EVENT
+        /begin EVENT
+          "10 ms task" "10ms" 1 DAQ 1 10 6 4
+        /end EVENT
+        /begin EVENT
+          "crank" "crank" 7 DAQ 1 0 0 3
+        /end EVENT
+      /end DAQ
+      /begin XCP_ON_CAN
+        0x0100
+        CAN_ID_BROADCAST 0x5FF
+        CAN_ID_MASTER 0x600
+        CAN_ID_SLAVE 0x601
+        BAUDRATE 500000
+        TRANSPORT_LAYER_INSTANCE "Vehicle"
+      /end XCP_ON_CAN
+      /begin XCP_ON_CAN
+        0x0100
+        CAN_ID_MASTER 0x98DAF100
+        CAN_ID_SLAVE 0x98DA00F1
+        BAUDRATE 500000
+        /begin CAN_FD
+          MAX_DLC 64
+        /end CAN_FD
+        TRANSPORT_LAYER_INSTANCE "Bench"
+      /end XCP_ON_CAN
+    /end IF_DATA
+  /end MODULE
+/end PROJECT

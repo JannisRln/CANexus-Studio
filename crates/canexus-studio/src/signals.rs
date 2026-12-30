@@ -60,6 +60,8 @@ use crate::{
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
     trigger_model::ValueSignal,
+    value_scale::ValueScale,
+    xy_plot::{self, XyState},
     Panel,
 };
 
@@ -556,11 +558,19 @@ pub(crate) enum DisplayKind {
     Numeric,
     /// Values of ECU variables with drafts and explicit writes.
     Calibration,
+    /// Signals over the first one.
+    Xy,
 }
 
 impl DisplayKind {
+    /// Whether it draws curves over time.
     pub(crate) fn is_plot(self) -> bool {
         self == Self::Graphics
+    }
+
+    /// Whether it shows more than the latest value.
+    fn needs_history(self) -> bool {
+        matches!(self, Self::Graphics | Self::Xy)
     }
 
     /// Name of the widget type in menus.
@@ -569,6 +579,7 @@ impl DisplayKind {
             Self::Graphics => "Graphics",
             Self::Numeric => "Numeric",
             Self::Calibration => "Calibration",
+            Self::Xy => "XY Plot",
         }
     }
 }
@@ -582,6 +593,8 @@ struct GraphicsInstance {
     unresolved: Vec<SignalBinding>,
     drop_notice: Option<(StatusKind, String)>,
     numeric_precision: Option<usize>,
+    bars: bool,
+    xy: XyState,
     display: HashMap<SignalBinding, SignalDisplay>,
     resolved_bindings: HashMap<SignalKey, SignalBinding>,
 }
@@ -607,6 +620,8 @@ impl GraphicsInstance {
             unresolved: Vec::new(),
             drop_notice: None,
             numeric_precision: preferences.numeric_precision,
+            bars: preferences.bars,
+            xy: XyState::new(preferences.xy),
             display,
             resolved_bindings: HashMap::new(),
         }
@@ -624,6 +639,8 @@ impl GraphicsInstance {
         let mut preferences = self.plot.preferences();
         preferences.bindings.clone_from(&self.bindings);
         preferences.numeric_precision = self.numeric_precision;
+        preferences.bars = self.bars;
+        preferences.xy = self.xy.preferences;
         preferences.binding_display = self
             .bindings
             .iter()
@@ -642,12 +659,36 @@ impl GraphicsInstance {
     /// Records changes made by the renderer using its already-resolved binding map.
     fn update_display(&mut self) {
         for (key, binding) in &self.resolved_bindings {
-            let settings = self.plot.display_settings(key);
+            let settings = SignalDisplay {
+                // Only the Numeric Display has it.
+                scale: self.display.get(binding).and_then(|known| known.scale),
+                ..self.plot.display_settings(key)
+            };
             if settings == SignalDisplay::default() {
                 self.display.remove(binding);
             } else if self.display.get(binding) != Some(&settings) {
                 self.display.insert(binding.clone(), settings);
             }
+        }
+    }
+
+    /// Scales of the resolved signals, for the table.
+    fn scales(&self) -> HashMap<SignalKey, ValueScale> {
+        self.resolved_bindings
+            .iter()
+            .filter_map(|(key, binding)| Some((key.clone(), self.display.get(binding)?.scale?)))
+            .collect()
+    }
+
+    /// Takes over the scale the user gave a signal, or removes it.
+    fn set_scale(&mut self, key: &SignalKey, scale: Option<ValueScale>) {
+        let Some(binding) = self.resolved_bindings.get(key) else {
+            return;
+        };
+        let settings = self.display.entry(binding.clone()).or_default();
+        settings.scale = scale;
+        if *settings == SignalDisplay::default() {
+            self.display.remove(binding);
         }
     }
 }
@@ -660,6 +701,8 @@ struct ProjectGraphics {
     inputs: Vec<(Panel, XcpSignalKey)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
+    /// Plot under the pointer and the time there; the other plots show it too.
+    pointer: Option<(Panel, f64)>,
 }
 
 impl ProjectGraphics {
@@ -676,6 +719,10 @@ impl ProjectGraphics {
         {
             self.target = self.active.first().map(|(panel, _, _)| *panel);
         }
+        // A closed plot no longer says when the pointer leaves it.
+        self.pointer = self
+            .pointer
+            .filter(|(from, _)| self.active.iter().any(|(panel, _, _)| panel == from));
         if !self
             .navigation_target
             .is_some_and(|target| self.instances.iter().any(|view| view.panel == target))
@@ -790,7 +837,7 @@ impl ProjectGraphics {
             let delivery = if self
                 .active
                 .iter()
-                .any(|(panel, _, kind)| *panel == view.panel && !kind.is_plot())
+                .any(|(panel, _, kind)| *panel == view.panel && !kind.needs_history())
             {
                 DeliveryMode::Latest
             } else {
@@ -967,6 +1014,8 @@ enum FrameLink {
         /// Data in which the plot already shows the sample. A paused replay
         /// delivers its samples again when another page brings new signals.
         shown_in: Option<u64>,
+        /// No sample is expected, only the time.
+        by_time: bool,
     },
     NoPlot(RawEventId),
 }
@@ -2309,7 +2358,7 @@ impl SignalWorkspace {
     /// Why the frame was not shown in a plot.
     pub(crate) fn frame_notice(&self, frame: RawEventId) -> Option<&'static str> {
         matches!(self.link, FrameLink::NoPlot(id) if id == frame)
-            .then_some("No Graphics widget shows a signal of this frame.")
+            .then_some("There is no Graphics widget with signals.")
     }
 
     /// Whether a signal comes from messages like this frame.
@@ -2343,19 +2392,8 @@ impl SignalWorkspace {
     /// Plot on the shown pages for this frame: one with the decoded sample,
     /// otherwise one with a signal of such messages.
     pub(crate) fn plot_for_frame(&self, event: &Observed<CanFrame>) -> Option<Panel> {
-        let (graphics, hub) = self.project_graphics.as_ref().zip(self.hub.as_ref())?;
-        let on_page = graphics
-            .active
-            .iter()
-            .filter(|(_, _, kind)| kind.is_plot())
-            .map(|(panel, _, _)| *panel);
-        let target = graphics.target;
-        let (first, others): (Vec<_>, Vec<_>) = on_page.partition(|panel| Some(*panel) == target);
-        let views: Vec<_> = first
-            .into_iter()
-            .chain(others)
-            .filter_map(|panel| graphics.instances.iter().find(|view| view.panel == panel))
-            .collect();
+        let hub = self.hub.as_ref()?;
+        let views = self.shown_plots();
         let sampled = views.iter().find(|view| {
             hub.with_state(|state| {
                 let time = state.time_for_selected_event(event, |key| view.resolved.contains(key));
@@ -2371,21 +2409,54 @@ impl SignalWorkspace {
         sampled.or_else(subscribed).map(|view| view.panel)
     }
 
-    /// Moves the cursor of a plot to the decoded sample of a frame. A plot
-    /// that has just been opened gets some time to receive it. Without project
-    /// pages there is only one plot.
-    pub(crate) fn focus_frame_in(&mut self, panel: Option<Panel>, event: &Observed<CanFrame>) {
+    /// Plot with signals on the shown pages, for the time of a frame.
+    pub(crate) fn plot_for_time(&self) -> Option<Panel> {
+        let views = self.shown_plots();
+        let filled = views.iter().find(|view| !view.bindings.is_empty());
+        filled.map(|view| view.panel)
+    }
+
+    /// Plots on the shown pages, first the target of new signals.
+    fn shown_plots(&self) -> Vec<&GraphicsInstance> {
+        let Some(graphics) = &self.project_graphics else {
+            return Vec::new();
+        };
+        let on_page = graphics
+            .active
+            .iter()
+            .filter(|(_, _, kind)| kind.is_plot())
+            .map(|(panel, _, _)| *panel);
+        let target = graphics.target;
+        let (first, others): (Vec<_>, Vec<_>) = on_page.partition(|panel| Some(*panel) == target);
+        first
+            .into_iter()
+            .chain(others)
+            .filter_map(|panel| graphics.instances.iter().find(|view| view.panel == panel))
+            .collect()
+    }
+
+    /// Moves the cursor of a plot to the decoded sample of a frame, or with
+    /// `by_time` only to its time. A plot that has just been opened gets some
+    /// time to receive the sample; without one the time is enough, too.
+    /// Without project pages there is only one plot.
+    pub(crate) fn focus_frame_in(
+        &mut self,
+        panel: Option<Panel>,
+        event: &Observed<CanFrame>,
+        by_time: bool,
+    ) {
         self.link = match (panel, &self.project_graphics) {
             (Some(panel), Some(_)) => FrameLink::Waiting {
                 panel,
                 event: *event,
                 until: Instant::now() + FRAME_LINK_WAIT,
                 shown_in: None,
+                by_time,
             },
             (None, Some(_)) => FrameLink::NoPlot(event.id),
             (_, None) => {
                 if let Some(hub) = &self.hub {
-                    self.plot.focus_frame(hub, event);
+                    self.plot.focus_frame(hub, event, true);
                 }
                 FrameLink::Idle
             }
@@ -2399,6 +2470,7 @@ impl SignalWorkspace {
             event,
             until,
             shown_in,
+            by_time,
         } = self.link
         else {
             return;
@@ -2414,12 +2486,13 @@ impl SignalWorkspace {
         let expired = Instant::now() >= until;
         let generation = hub.with_state(|state| state.data_generation());
         if shown_in != Some(generation) {
-            let shown = view.plot.focus_frame(hub, &event);
+            let shown = view.plot.focus_frame(hub, &event, by_time || expired);
             self.link = FrameLink::Waiting {
                 panel,
                 event,
                 until,
                 shown_in: shown.then_some(generation),
+                by_time,
             };
         }
         if expired {
@@ -3015,28 +3088,71 @@ impl SignalWorkspace {
         };
         let mut add = false;
         let mut dragged = None;
-        let (removed, request) = if !kind.is_plot() {
+        let mut reordered = false;
+        let mut pointer = None;
+        let shared = graphics
+            .pointer
+            .and_then(|(from, time)| (from != panel).then_some(time));
+        let (removed, request) = if kind == DisplayKind::Xy {
             let keys = view.shown();
-            crate::value_table::show(
+            let actions = xy_plot::show(ui, hub, &keys, &mut view.xy, &mut view.plot, shared);
+            add = actions.add;
+            pointer = actions.pointer;
+            dragged = actions.dragged;
+            let first = actions.x.and_then(|key| view.resolved_bindings.get(&key));
+            if let Some(at) =
+                first.and_then(|first| view.bindings.iter().position(|one| one == first))
+            {
+                view.bindings[..=at].rotate_right(1);
+                reordered = true;
+            }
+            (actions.removed, actions.inspect)
+        } else if !kind.is_plot() {
+            let keys = view.shown();
+            let mut look = crate::value_table::Look {
+                precision: view.numeric_precision,
+                bars: view.bars,
+                scales: view.scales(),
+                changed: None,
+            };
+            let shown = crate::value_table::show(
                 ui,
                 kind,
                 hub,
                 &keys,
                 self.library.slots(),
                 self.measuring,
-                &mut view.numeric_precision,
+                &mut look,
                 &mut add,
                 &mut dragged,
-            )
+            );
+            view.numeric_precision = look.precision;
+            view.bars = look.bars;
+            if let Some((key, scale)) = look.changed {
+                view.set_scale(&key, scale);
+            }
+            shown
         } else {
             view.plot.offers_add = true;
             view.plot.measuring = self.measuring;
+            view.plot.shared_t = shared;
             let removed = view.plot.show(ui, hub);
+            pointer = view.plot.pointer_time();
             add = view.plot.take_add_request();
             dragged = view.plot.take_dragged();
             view.update_display();
             (removed, view.plot.take_inspection(hub))
         };
+        let before = graphics.pointer;
+        if let Some(time) = pointer {
+            graphics.pointer = Some((panel, time));
+        } else if before.is_some_and(|(from, _)| from == panel) {
+            graphics.pointer = None;
+        }
+        if graphics.pointer != before {
+            // Plots drawn before this one, also in other windows.
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
         if let Some(binding) = dragged.and_then(|key| view.resolved_bindings.get(&key)) {
             egui::DragAndDrop::set_payload(
                 ui.ctx(),
@@ -3046,10 +3162,11 @@ impl SignalWorkspace {
                 },
             );
         }
-        let mut changed = view
-            .unresolved
-            .iter()
-            .any(|binding| !view.bindings.contains(binding));
+        let mut changed = reordered
+            | view
+                .unresolved
+                .iter()
+                .any(|binding| !view.bindings.contains(binding));
         for key in removed {
             if let Some(binding) = binding_for_key(self.library.slots(), &key) {
                 view.bindings.retain(|candidate| candidate != &binding);
@@ -4117,6 +4234,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-5.0, 100.0)),
+            scale: None,
         };
         graphics.instances[0]
             .plot
@@ -4227,7 +4345,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
             .iter()
             .find(|event| workspace.plot_for_frame(event) == Some(panel))
             .unwrap();
-        workspace.focus_frame_in(Some(panel), &event);
+        workspace.focus_frame_in(Some(panel), &event, false);
         workspace.poll_frame_link(&ctx);
         assert_eq!(shown(&workspace), Some(event.id));
 
@@ -4715,6 +4833,178 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
     }
 
     #[test]
+    fn a_numeric_display_shows_bars_with_the_scale_of_each_signal() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let mut saved = workspace.plot_preferences();
+        saved.bars = true;
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, saved)],
+            vec![(panel, "Values".into(), DisplayKind::Numeric)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(5);
+        let texts = |workspace: &mut SignalWorkspace| {
+            let ctx = egui::Context::default();
+            let mut texts = String::new();
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                workspace.show_project_graphics(ui, panel);
+            });
+            output.textures_delta.clear();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    texts.push_str(text.galley.text());
+                    texts.push('\n');
+                }
+            }
+            texts
+        };
+        // The database has a range, so nothing is missing.
+        let shown = texts(&mut workspace);
+        assert!(
+            shown.contains("Bar\n") && !shown.contains("no scale"),
+            "{shown}"
+        );
+        let view = &mut workspace.project_graphics.as_mut().unwrap().instances[0];
+        let key = view.shown().remove(0);
+        let scale = ValueScale {
+            from: -10.0,
+            to: 100.0,
+            error_below: None,
+            warning_below: None,
+            warning_above: None,
+            error_above: Some(-5.0),
+        };
+        view.set_scale(&key, Some(scale));
+        let shown = texts(&mut workspace);
+        assert!(shown.contains("Above -5"), "{shown}");
+        let (_, saved) = workspace.project_graphics_preferences().remove(0);
+        assert!(saved.bars && saved.valid());
+        assert_eq!(saved.binding_display[0].settings.scale, Some(scale));
+        let view = &mut workspace.project_graphics.as_mut().unwrap().instances[0];
+        view.set_scale(&key, None);
+        let (_, saved) = workspace.project_graphics_preferences().remove(0);
+        assert!(saved.binding_display.is_empty());
+    }
+
+    #[test]
+    fn plots_show_the_time_under_the_pointer_of_another_plot() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("DriveMode");
+        let saved = workspace.plot_preferences();
+        let [first, second, xy] = [1, 2, 3].map(Panel::ProjectWidget);
+        let active = vec![
+            (first, "A".to_owned(), DisplayKind::Graphics),
+            (second, "B".to_owned(), DisplayKind::Graphics),
+            (xy, "XY".to_owned(), DisplayKind::Xy),
+        ];
+        workspace.install_project_graphics(
+            [first, second, xy]
+                .map(|panel| (panel, saved.clone()))
+                .to_vec(),
+            active.clone(),
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(50);
+        let ctx = egui::Context::default();
+        let frame = |workspace: &mut SignalWorkspace, pointer: egui::Pos2| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1500.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                for (index, panel) in [first, second, xy].into_iter().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let top = index as f32 * 500.0;
+                    let area =
+                        egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(900.0, 490.0));
+                    ui.scope_builder(egui::UiBuilder::new().id_salt(index).max_rect(area), |ui| {
+                        workspace.show_project_graphics(ui, panel);
+                    });
+                }
+            });
+            output.textures_delta.clear();
+            let times = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("t = ") => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            });
+            times.collect::<Vec<_>>()
+        };
+        let inside = egui::pos2(500.0, 250.0);
+        for _ in 0..3 {
+            frame(&mut workspace, inside);
+        }
+        let times = frame(&mut workspace, inside);
+        assert_eq!(times.len(), 3, "{times:?}");
+        assert!(times.iter().all(|time| *time == times[0]));
+        // Neither the closed plot nor one without the pointer keeps it.
+        let outside = egui::pos2(500.0, 495.0);
+        frame(&mut workspace, outside);
+        assert!(frame(&mut workspace, outside).is_empty());
+        frame(&mut workspace, inside);
+        workspace.update_project_graphics(active[1..].to_vec(), |_| true);
+        assert_eq!(workspace.project_graphics.as_ref().unwrap().pointer, None);
+    }
+
+    #[test]
+    fn an_xy_plot_draws_the_other_signals_over_the_first() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("DriveMode");
+        let mut saved = workspace.plot_preferences();
+        saved.xy.line = false;
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, saved.clone())],
+            vec![(panel, "XY".into(), DisplayKind::Xy)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(50);
+        let ctx = egui::Context::default();
+        let mut run = |events: Vec<egui::Event>| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                workspace.show_project_graphics(ui, panel);
+            });
+            output.textures_delta.clear();
+            let text = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            };
+            output.shapes.iter().filter_map(text).collect::<Vec<_>>()
+        };
+        let shown = run(Vec::new());
+        let has = |shown: &[(String, egui::Pos2)], text: &str| {
+            shown.iter().any(|(one, _)| one.contains(text))
+        };
+        assert!(has(&shown, "Throttle [%]") && has(&shown, "DriveMode"));
+        assert!(has(&shown, " pairs, sampled together"), "{shown:?}");
+        assert_eq!(workspace.project_graphics_preferences()[0].1, saved);
+    }
+
+    #[test]
     fn dragged_signal_moves_or_copies_with_its_display_settings() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
@@ -4741,6 +5031,14 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((0.0, 50.0)),
+            scale: Some(ValueScale {
+                from: 0.0,
+                to: 100.0,
+                error_below: None,
+                warning_below: None,
+                warning_above: Some(1.0),
+                error_above: None,
+            }),
         };
         let graphics = workspace.project_graphics.as_mut().unwrap();
         graphics.instances[0]
@@ -5072,6 +5370,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-1.0, 101.0)),
+            scale: None,
         };
         original.plot.set_display_settings(&key, settings);
         let saved = original.plot_preferences();

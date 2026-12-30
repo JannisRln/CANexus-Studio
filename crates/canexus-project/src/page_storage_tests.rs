@@ -235,7 +235,7 @@ fn two_sessions_combine_layout_changes_of_different_widgets() {
     .unwrap();
     left.save(&project, Some(&both)).unwrap();
     let error = right.save(&project, Some(&moved)).unwrap_err().to_string();
-    assert!(error.contains("page other: conflicting"), "{error}");
+    assert!(error.ends_with("canexus/pages/other"), "{error}");
     assert!(sound(&project).same_portable_layout(&both));
 }
 
@@ -267,9 +267,14 @@ fn the_same_place_changed_twice_is_a_conflict() {
         file: "test-w1".into(),
     };
     let base = file(place(Side::Left, 300));
-    let merge = |a: Place, b: Place| merge_file(&key, &base, &file(a), &file(b));
+    let choices = ConflictChoices::default();
+    let merge = |a: Place, b: Place| {
+        let mut resolver = Resolver::new(&choices);
+        let merged = merge_file(&key, &base, &file(a), &file(b), None, &mut resolver)?;
+        resolver.finish().map(|()| merged)
+    };
     let error = merge(place(Side::Right, 300), place(Side::Left, 400)).unwrap_err();
-    assert!(error.to_string().contains("page.place"), "{error}");
+    assert!(error.to_string().ends_with(": place"), "{error}");
     let same = place(Side::Top, 1);
     assert_eq!(
         merge(same.clone(), same.clone()).unwrap().content,
@@ -817,20 +822,27 @@ mod objects {
         let mut three = two.clone();
         two.save(&project, Some(&workspace(&[("b", "{}".into())])))
             .unwrap();
-        let error = three
-            .save(
-                &project,
-                Some(&start(&[
-                    ("engine-1", &renamed),
-                    ("brake-2", ENGINE),
-                    ("c", ENGINE),
-                ])),
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("trace-a/filters/c.toml"),
-            "{error}"
-        );
+        // The widget is kept or dropped with all its objects.
+        let draft = start(&[("engine-1", &renamed), ("brake-2", ENGINE), ("c", ENGINE)]);
+        let Err(WorkspaceSaveError::Conflicts(found)) = three.save(&project, Some(&draft)) else {
+            panic!("no conflict");
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, "canexus/pages/main/trace-a.toml");
+        assert_eq!(found[0].disk, None);
+        for (keep, widgets) in [(Keep::Disk, 1), (Keep::Mine, 2)] {
+            let mut choices = ConflictChoices::default();
+            choices.choose(found[0].clone(), keep);
+            let mut session = three.clone();
+            session.resolve(choices);
+            session.save(&project, Some(&draft)).unwrap();
+            // The other widget has taken the place in the meantime.
+            let saved = model(&PageStore::read(&project).unwrap());
+            assert_eq!(saved.pages()[0].widgets.len(), widgets);
+            if keep == Keep::Mine {
+                assert_eq!(names(&saved, 0).len(), 3);
+            }
+        }
     }
 
     #[test]
@@ -879,4 +891,49 @@ mod objects {
         let store = steps(&empty, &full);
         steps(&store, &less);
     }
+}
+
+fn events(events: &[(i64, &str)]) -> String {
+    let entry =
+        |(id, name): &(i64, &str)| format!("\n[[daq.events]]\nid = {id}\nname = \"{name}\"\n");
+    events.iter().map(entry).collect()
+}
+
+/// The text after the event channels of `[daq]` were replaced.
+fn with_events(text: &str, list: &[(i64, &str)]) -> String {
+    let before: Table = text.parse().unwrap();
+    let mut after = before.clone();
+    let list: Table = events(list).parse().unwrap();
+    let list = list["daq"]["events"].clone();
+    let daq = after["daq"].as_table_mut().unwrap();
+    daq.insert("events".into(), list);
+    let generated = parse_edit(&toml::to_string(&after).unwrap()).unwrap();
+    let mut document = parse_edit(text).unwrap();
+    patch_table(document.as_table_mut(), &generated, &before, &after);
+    let edited = document.to_string();
+    assert_eq!(edited.parse::<Table>().unwrap(), after, "{edited}");
+    edited
+}
+
+#[test]
+fn new_and_replaced_tables_stand_together_at_their_place() {
+    let head = "id = \"ecu\"\n\n[transport]\nchannel = \"a\"\n\n\
+                # Measuring.\n[daq]\nstart = \"manual\"\n";
+    let ranges = "\n# Writing.\n[[daq.ranges]]\nlength = 1\n";
+    let rates = "\n[daq.rates]\nspeed = 1\n";
+    let (fast, slow) = ((2, "1 ms"), (1, "10 ms"));
+
+    // The first ones come behind the other DAQ settings.
+    let plain = format!("{head}{ranges}");
+    assert_eq!(
+        with_events(&plain, &[fast, slow]),
+        format!("{plain}{}", events(&[fast, slow]))
+    );
+    // Later ones stand where the old ones did; known ones keep comments.
+    let slow = format!("\n# The slow one.{}", events(&[slow]));
+    let old = format!("{head}{}{slow}{ranges}{rates}", events(&[(0, "a")]));
+    assert_eq!(
+        with_events(&old, &[fast, (1, "10 ms")]),
+        format!("{head}{}{slow}{ranges}{rates}", events(&[fast]))
+    );
 }

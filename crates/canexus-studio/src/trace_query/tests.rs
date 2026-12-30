@@ -402,7 +402,7 @@ fn fixed_history_predecessors_follow_aggregate_identity_across_result_pages() {
     row.previous = fenced.stats[0].previous.as_ref();
     row.gap_since_previous = fenced.stats[0].gap_since_previous;
     assert!(matches!(
-        crate::trace_change::row_change(&[], &row),
+        crate::trace_change::row_change(&[], None, &row),
         crate::trace_change::Change::Unknown(_)
     ));
 }
@@ -1047,7 +1047,7 @@ pub(crate) mod whole_messages {
             uds(2, 0x7e9, &[2, 0x7e, 0]),
         ];
         let found = |matching: &Observed<CanFrame>| {
-            let mut collector = Collector::new(&transfers(&events));
+            let mut collector = Collector::new(&transfers(&events), &[]);
             for event in &events {
                 collector.note(event, || event.id == matching.id);
             }
@@ -1057,5 +1057,67 @@ pub(crate) mod whole_messages {
         assert_eq!(found(&events[1]), [true, true, false]);
         assert_eq!(found(&events[2]), [true, false, true]);
         assert_eq!(found(&events[0]), [true; 3]);
+    }
+
+    /// The frames that `matching` brings, itself included.
+    fn brought(
+        events: &[Observed<CanFrame>],
+        xcp: &[crate::xcp_names::Route],
+        matching: usize,
+    ) -> Vec<usize> {
+        let mut transfers = TransferCollector::default();
+        transfers.observe(events);
+        let mut collector = Collector::new(transfers.log(), xcp);
+        for event in events {
+            collector.note(event, || event.id == events[matching].id);
+        }
+        let related = collector.finish();
+        let related = |index: &usize| related.contains(&events[*index]);
+        (0..events.len()).filter(related).collect()
+    }
+
+    #[test]
+    fn an_xcp_command_belongs_to_its_answers() {
+        use crate::xcp_names::tests::{frame, routes};
+        let events = [
+            frame(0x7f0, &[0xff, 0], 0),
+            frame(0x7f1, &[0xff, 0x15, 0xc0, 8, 8, 0, 1, 1], 1),
+            // A block upload has several answers, with measured data between.
+            frame(0x7f0, &[0xf5, 14], 2),
+            frame(0x7f1, &[0xff, 1, 2, 3, 4, 5, 6, 7], 3),
+            frame(0x7f1, &[0, 0, 0, 0], 4),
+            frame(0x7f1, &[0xff, 8, 9, 10, 11, 12, 13, 14], 5),
+            frame(0x7f0, &[0xf0, 1, 2], 6),
+            frame(0x7f1, &[0xfe, 0x24], 7),
+        ];
+        let routes = routes();
+        assert_eq!(brought(&events, &routes, 0), [0, 1]);
+        for matching in [2, 3, 5] {
+            assert_eq!(brought(&events, &routes, matching), [2, 3, 5]);
+        }
+        assert_eq!(brought(&events, &routes, 7), [6, 7], "the refused command");
+        assert!(brought(&events, &routes, 4).is_empty());
+        // Without the ECU in the project the frames can be anything.
+        assert!(brought(&events, &[], 2).is_empty());
+    }
+
+    #[test]
+    fn an_sdo_access_brings_all_its_frames() {
+        let sdo = |sequence, id, data: &[u8]| uds(sequence, id, data);
+        let events = [
+            sdo(0, 0x605, &[0x40, 8, 0x10, 0, 0, 0, 0, 0]),
+            sdo(1, 0x585, &[0x41, 8, 0x10, 0, 9, 0, 0, 0]),
+            sdo(2, 0x606, &[0x40, 0, 0x10, 0, 0, 0, 0, 0]),
+            sdo(3, 0x605, &[0x60, 0, 0, 0, 0, 0, 0, 0]),
+            sdo(4, 0x585, &[0, b'D', b'r', b'i', b'v', b'e', 0, 0]),
+            sdo(5, 0x585, &[0x80, 0, 0x20, 0, 0, 0, 2, 6]),
+            sdo(6, 0x605, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
+            sdo(7, 0x585, &[0x80, 0, 0x20, 0, 0, 0, 2, 6]),
+        ];
+        assert_eq!(brought(&events, &[], 4), [0, 1, 3, 4, 5]);
+        assert_eq!(brought(&events, &[], 2), [2]);
+        assert_eq!(brought(&events, &[], 7), [6, 7]);
+        // Without evidence of CANopen nothing belongs together.
+        assert!(brought(&events[2..5], &[], 0).is_empty());
     }
 }

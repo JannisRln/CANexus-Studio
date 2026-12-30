@@ -16,7 +16,7 @@ use std::{
 
 use canexus_core::{
     can::{CanFrame, CanId},
-    event::{ChannelId, Observed},
+    event::{ChannelId, Observed, RawEventId},
     SourceId,
 };
 
@@ -65,9 +65,29 @@ type FrameKey = (SourceId, u64);
 struct Log {
     answers: Vec<Answer>,
     /// The command by the frame that answers it.
-    commands: HashMap<FrameKey, CanFrame>,
+    commands: HashMap<FrameKey, Command>,
     /// Oldest first.
     order: VecDeque<FrameKey>,
+    /// Answers bound so far.
+    added: u64,
+}
+
+/// A command that an ECU has answered.
+#[derive(Clone, Copy, Debug)]
+struct Command {
+    channel: ChannelId,
+    sequence: u64,
+    frame: CanFrame,
+}
+
+impl Command {
+    fn of(event: &Observed<CanFrame>) -> Self {
+        Self {
+            channel: event.channel,
+            sequence: event.id.sequence,
+            frame: event.value,
+        }
+    }
 }
 
 impl Connections {
@@ -75,11 +95,12 @@ impl Connections {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn bind(&self, answer: FrameKey, command: CanFrame) {
+    fn bind(&self, answer: FrameKey, command: Command) {
         let mut log = self.lock();
         // A replay loop sees the same frame again.
         if log.commands.insert(answer, command).is_none() {
             log.order.push_back(answer);
+            log.added = log.added.wrapping_add(1);
         }
         if log.order.len() > MAX_BOUND {
             if let Some(oldest) = log.order.pop_front() {
@@ -91,7 +112,46 @@ impl Connections {
     /// The command that the answer `event` belongs to, if both were seen.
     fn command(&self, event: &Observed<CanFrame>) -> Option<CanFrame> {
         let key = (event.id.source, event.id.sequence);
-        self.lock().commands.get(&key).copied()
+        let log = self.lock();
+        log.commands.get(&key).map(|command| command.frame)
+    }
+
+    /// Changes when a further answer belongs to a command.
+    pub(crate) fn answered(&self) -> u64 {
+        self.lock().added
+    }
+
+    /// The commands of `routes` with their answers, each as the frames of one
+    /// channel, the command first.
+    pub(crate) fn dialogs(&self, routes: &[Route]) -> Vec<(ChannelId, Vec<RawEventId>)> {
+        let mut dialogs: Vec<(ChannelId, Vec<RawEventId>)> = Vec::new();
+        if routes.is_empty() {
+            return dialogs;
+        }
+        let log = self.lock();
+        let mut places = HashMap::new();
+        for answer in &log.order {
+            let Some(command) = log.commands.get(answer) else {
+                continue;
+            };
+            let (master, channel) = (command.frame.id(), command.channel);
+            let known = |route: &Route| (route.channel, route.master) == (channel, master);
+            if !routes.iter().any(known) {
+                continue;
+            }
+            let id = |sequence| RawEventId {
+                source: answer.0,
+                sequence,
+            };
+            let place = *places
+                .entry((answer.0, command.sequence))
+                .or_insert(dialogs.len());
+            if place == dialogs.len() {
+                dialogs.push((channel, vec![id(command.sequence)]));
+            }
+            dialogs[place].1.push(id(answer.1));
+        }
+        dialogs
     }
 
     fn latest(answers: &[Answer], of: &Answer) -> Option<Layout> {
@@ -138,7 +198,7 @@ impl Connections {
 /// same; it only matters on the IDs of a project ECU.
 #[derive(Debug, Default)]
 pub(crate) struct Collector {
-    requests: Vec<(SourceId, ChannelId, CanFrame)>,
+    requests: Vec<(SourceId, Command)>,
     pairs: Vec<Pair>,
 }
 
@@ -149,7 +209,7 @@ struct Pair {
     channel: ChannelId,
     master: CanId,
     slave: CanId,
-    last: Option<CanFrame>,
+    last: Option<Command>,
 }
 
 impl Collector {
@@ -159,20 +219,21 @@ impl Collector {
             let sender = (event.id.source, event.channel, event.value.id());
             // The next command ends the wait. Later answers of the ECU can
             // contain data that looks like an answer to CONNECT.
-            self.requests
-                .retain(|(source, channel, frame)| (*source, *channel, frame.id()) != sender);
+            self.requests.retain(|(source, command)| {
+                (*source, command.channel, command.frame.id()) != sender
+            });
             self.follow(log, event);
             if data.first() != Some(&0xff) {
                 continue;
             }
             if let Some(layout) = connect_answer(data) {
                 let (source, channel, slave) = sender;
-                for &(_, _, request) in self
+                for &(_, request) in self
                     .requests
                     .iter()
-                    .filter(|request| (request.0, request.1) == (source, channel))
+                    .filter(|(from, request)| (*from, request.channel) == (source, channel))
                 {
-                    let master = request.id();
+                    let master = request.frame.id();
                     self.pairs.retain(|pair| {
                         (pair.source, pair.channel, pair.master, pair.slave)
                             != (source, channel, master, slave)
@@ -201,7 +262,7 @@ impl Collector {
                 if self.requests.len() == MAX_REQUESTS {
                     self.requests.remove(0);
                 }
-                self.requests.push((sender.0, sender.1, event.value));
+                self.requests.push((sender.0, Command::of(event)));
             }
         }
     }
@@ -214,7 +275,7 @@ impl Collector {
                 continue;
             }
             match event.value.data() {
-                [0xc0..=0xff, ..] if id == pair.master => pair.last = Some(event.value),
+                [0xc0..=0xff, ..] if id == pair.master => pair.last = Some(Command::of(event)),
                 [0xfe | 0xff, ..] if id == pair.slave => {
                     if let Some(command) = pair.last {
                         log.bind((event.id.source, event.id.sequence), command);
@@ -718,7 +779,7 @@ mod tests {
     fn uploads_leave_out_fill_bytes() {
         let log = Connections::default();
         let event = frame(0x7f1, &[0xff, 0, 0, 0, 1, 2, 3, 4], 1);
-        let command = frame(0x7f0, &[0xf5, 1], 0).value;
+        let command = Command::of(&frame(0x7f0, &[0xf5, 1], 0));
         log.bind((event.id.source, event.id.sequence), command);
         for (element, expected) in [
             (1, "For UPLOAD, 1 byte: 00"),
@@ -737,7 +798,7 @@ mod tests {
     #[test]
     fn the_oldest_bound_answers_are_dropped() {
         let log = Connections::default();
-        let command = frame(0x7f0, &UPLOAD, 0).value;
+        let command = Command::of(&frame(0x7f0, &UPLOAD, 0));
         for sequence in 0..=MAX_BOUND as u64 {
             log.bind((SourceId::new(1), sequence), command);
         }

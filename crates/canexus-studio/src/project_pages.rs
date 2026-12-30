@@ -45,7 +45,7 @@ use crate::{
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
-    Panel, Trace,
+    CommandId, Panel, Trace,
 };
 
 #[derive(Clone, Copy)]
@@ -92,6 +92,11 @@ impl Builtin {
 /// Catalog submenu of the XCP tool widgets and the XCP page template.
 const XCP_GROUP: &str = "XCP";
 
+/// Signals over another signal instead of over time.
+const XY_KIND: &str = "builtin.xy";
+/// Comparison of the selected frame with a reference frame.
+const DIFFERENCE_KIND: &str = "builtin.trace_difference";
+
 /// Display participation is opt-in and does not establish a data route.
 const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.trace", "Trace")
@@ -104,12 +109,16 @@ const CATALOG: &[Builtin] = &[
     .least(36, 6),
     Builtin::new("builtin.database", "Database"),
     Builtin::new("builtin.inspector", "Inspector"),
+    Builtin::new(DIFFERENCE_KIND, "Frame Difference").least(32, 8),
     Builtin::new("builtin.graphics", "Graphics")
         .in_measurement()
         .least(36, 9),
     Builtin::new("builtin.numeric", "Numeric Display")
         .in_measurement()
         .least(28, 6),
+    Builtin::new(XY_KIND, "XY Plot")
+        .in_measurement()
+        .least(36, 10),
     Builtin::new("builtin.signals", "Signal Explorer").least(32, 9),
     Builtin::new("builtin.canopen", "CANopen Network Explorer").least(36, 8),
     Builtin::new(NETWORK_KIND, "J1939 Network Explorer"),
@@ -149,8 +158,10 @@ fn search_words(kind: &str) -> &'static str {
     match kind {
         "builtin.trace" => "messages frames log",
         "builtin.database" => "dbc messages",
+        DIFFERENCE_KIND => "compare diff reference trace",
         "builtin.graphics" => "plot chart curve oscilloscope",
-        "builtin.numeric" => "value data gauge",
+        "builtin.numeric" => "value data gauge bar",
+        XY_KIND => "x/y scatter lissajous characteristic curve chart graph",
         "builtin.canopen" => "nmt sdo pdo eds dcf heartbeat emergency",
         NETWORK_KIND => "ecu address claim pgn",
         DIAGNOSTICS_KIND => "dm1 dm2 dtc spn fmi trouble codes faults",
@@ -173,7 +184,8 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
         "builtin.database" => ToolbarIcon::Table,
         "builtin.inspector" => ToolbarIcon::Properties,
-        "builtin.graphics" => ToolbarIcon::Plot,
+        DIFFERENCE_KIND => ToolbarIcon::Columns,
+        "builtin.graphics" | XY_KIND => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
         "builtin.xcp.calibration" => ToolbarIcon::Edit,
@@ -377,9 +389,11 @@ enum View {
     Plot(PlotPreferences),
     Numeric(PlotPreferences),
     Calibration(PlotPreferences),
+    Xy(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
     Inspector,
+    Difference,
     MeasurementConfiguration,
     Database(crate::project_ui::DatabaseViewState),
     Xcp(Box<XcpView>),
@@ -398,6 +412,7 @@ fn display_kind(view: &View) -> Option<DisplayKind> {
         View::Plot(_) => Some(DisplayKind::Graphics),
         View::Numeric(_) => Some(DisplayKind::Numeric),
         View::Calibration(_) => Some(DisplayKind::Calibration),
+        View::Xy(_) => Some(DisplayKind::Xy),
         _ => None,
     }
 }
@@ -439,6 +454,15 @@ impl Binding {
 
     pub(crate) fn is_inspector(&self) -> bool {
         matches!(self.view, View::Inspector)
+    }
+
+    pub(crate) fn is_difference(&self) -> bool {
+        matches!(self.view, View::Difference)
+    }
+
+    /// Whether it shows the selected frame of a Trace.
+    pub(crate) fn follows_trace(&self) -> bool {
+        self.is_inspector() || self.is_difference()
     }
 
     pub(crate) fn is_trace(&self) -> bool {
@@ -535,6 +559,17 @@ impl Home {
             directory: project.instance.context().project_dir().to_path_buf(),
             channels: ChannelNames::of(project),
         }
+    }
+
+    /// How the project saves the path of one of its files.
+    pub(crate) fn stored(&self, path: &Path) -> Result<PathBuf, String> {
+        let relative = path.strip_prefix(&self.directory);
+        portable_path(relative.map_err(|_| "The file is outside this project")?)
+    }
+
+    /// The path of a file from a saved one.
+    pub(crate) fn opened(&self, path: &Path) -> Result<PathBuf, String> {
+        Ok(self.directory.join(portable_path(path)?))
     }
 
     /// Whether folder and channels are still those of the project.
@@ -648,7 +683,7 @@ fn decode_view(
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             let files = std::mem::take(&mut value.objects).filters;
-            let opened = |path: &Path| Ok(home.directory.join(portable_path(path)?));
+            let opened = |path: &Path| home.opened(path);
             value.preferences.groups.put_files(files, &opened);
             value.validate()?;
             // Match the live renderer's normalization before taking its projection
@@ -669,9 +704,12 @@ fn decode_view(
         "builtin.database" => Err("Database does not accept instance settings".into()),
         "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
+        DIFFERENCE_KIND if config.is_empty() => Ok(View::Difference),
+        DIFFERENCE_KIND => Err("Frame Difference does not accept instance settings".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, home)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, home)?)),
         "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, home)?)),
+        XY_KIND => Ok(View::Xy(decode_plot(config, home)?)),
         "builtin.canopen" if slot.is_some() => {
             let mut value: CanopenPreferences = decode(config)?;
             value.project_dir = Some(home.directory.clone());
@@ -721,15 +759,15 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
             let mut value = value.as_ref().clone();
             value.validate()?;
             let stored = |path: &Path| {
-                let relative = path.strip_prefix(&home.directory).map_err(|_| {
-                    "Trace uses a DBC outside this project; remove that filter binding before saving"
-                })?;
-                portable_path(relative)
+                if !path.starts_with(&home.directory) {
+                    return Err("Trace uses a DBC outside this project; remove that filter binding before saving".into());
+                }
+                home.stored(path)
             };
             value.objects.filters = value.preferences.groups.take_files(&stored)?;
             encode(&value)
         }
-        View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
+        View::Plot(value) | View::Numeric(value) | View::Calibration(value) | View::Xy(value) => {
             encode(&portable_plot(value.clone(), home)?)
         }
         View::Canopen(value) => {
@@ -747,6 +785,7 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
         | View::WriteConsole
         | View::Stateless
         | View::Inspector
+        | View::Difference
         | View::MeasurementConfiguration
         | View::Database(_)
         | View::Unavailable(_) => Ok(String::new()),
@@ -805,6 +844,7 @@ fn projected_binding(
         | View::MeasurementConfiguration
         | View::Database(_)
         | View::Inspector
+        | View::Difference
         | View::Xcp(_)
         | View::XcpArray(_)
         | View::J1939(_)
@@ -815,7 +855,8 @@ fn projected_binding(
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_)
-        | View::Calibration(_) => slots.panel(&instance.id)?,
+        | View::Calibration(_)
+        | View::Xy(_) => slots.panel(&instance.id)?,
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
@@ -1127,9 +1168,13 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value) | View::Numeric(value) | View::Calibration(value), panel) => {
-                views.graphics.push((panel, value.clone()))
-            }
+            (
+                View::Plot(value)
+                | View::Numeric(value)
+                | View::Calibration(value)
+                | View::Xy(value),
+                panel,
+            ) => views.graphics.push((panel, value.clone())),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
         }
@@ -1446,8 +1491,10 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
     match widget.kind.as_str() {
         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
         "builtin.inspector"
+        | DIFFERENCE_KIND
         | "builtin.graphics"
         | "builtin.numeric"
+        | XY_KIND
         | "builtin.xcp.calibration"
         | "builtin.xcp.array"
         | "builtin.xcp.symbols"
@@ -2575,8 +2622,10 @@ fn capture_projection(
                     .iter()
                     .find(|(panel, _)| *panel == binding.panel)
                 {
-                    if let View::Plot(value) | View::Numeric(value) | View::Calibration(value) =
-                        &mut binding.view
+                    if let View::Plot(value)
+                    | View::Numeric(value)
+                    | View::Calibration(value)
+                    | View::Xy(value) = &mut binding.view
                     {
                         value.clone_from(settings);
                     }
@@ -2916,7 +2965,7 @@ impl ProjectPages {
             visible(panel)
                 || (page.layout.contains(&panel)
                     && page.bindings.iter().any(|binding| {
-                        binding.is_inspector()
+                        binding.follows_trace()
                             && visible(binding.panel)
                             && inspectors
                                 .get(&binding.panel)
@@ -2969,7 +3018,7 @@ impl ProjectPages {
             .filter(|(_, widget)| {
                 matches!(
                     widget.kind.as_str(),
-                    "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration"
+                    "builtin.graphics" | "builtin.numeric" | XY_KIND | "builtin.xcp.calibration"
                 )
             })
             .filter_map(|(page, widget)| {
@@ -3422,20 +3471,55 @@ impl ProjectPages {
     /// Palette entries for the other pages of the main window and for every
     /// built-in widget. Both run the transactions of the page strip and the
     /// Widgets menu.
+    /// Pages in the tab strip of the main window, in its order.
+    fn strip(&self) -> impl Iterator<Item = &WorkspacePage> {
+        let pages = self.model.pages().iter();
+        pages.filter(|page| self.has_pages() && !page.floating)
+    }
+
+    /// Place of the shown page in the tab strip, from 1.
+    pub(crate) fn shown_page_number(&self) -> Option<u8> {
+        let shown = self.model.active_page();
+        let index = self.strip().position(|page| page.id == shown)?;
+        u8::try_from(index + 1).ok()
+    }
+
+    /// The page that a page command shows, or why it shows none.
+    pub(crate) fn page_for(&self, id: CommandId) -> Result<&str, &'static str> {
+        let strip: Vec<_> = self.strip().map(|page| page.id.as_str()).collect();
+        let shown = strip
+            .iter()
+            .position(|page| *page == self.model.active_page());
+        let count = strip.len();
+        let index = match (id, shown) {
+            (CommandId::Page(number), _) => usize::from(number).wrapping_sub(1),
+            _ if count < 2 => return Err("The main window has no other page."),
+            (CommandId::PreviousPage, Some(shown)) => (shown + count - 1) % count,
+            (_, Some(shown)) => (shown + 1) % count,
+            (_, None) => 0,
+        };
+        match strip.get(index) {
+            Some(_) if shown == Some(index) => Err("This page is already shown."),
+            Some(page) => Ok(page),
+            None => Err("The main window has fewer pages."),
+        }
+    }
+
     pub(crate) fn palette_entries(
         &self,
         busy: Option<&'static str>,
     ) -> Vec<command_palette::Entry> {
         use command_palette::{Action, Category, Entry};
-        let pages = self
-            .model
-            .pages()
-            .iter()
-            .filter(|page| {
-                self.has_pages() && !page.floating && page.id != self.model.active_page()
-            })
-            .map(|page| Entry {
-                action: Action::OpenPage(page.id.clone()),
+        let pages = (1..)
+            .zip(self.strip())
+            .filter(|(_, page)| page.id != self.model.active_page())
+            .map(|(number, page)| Entry {
+                // As a command it has a key.
+                action: if CommandId::Page(number).name().is_empty() {
+                    Action::OpenPage(page.id.clone())
+                } else {
+                    Action::Command(CommandId::Page(number))
+                },
                 category: Category::Pages,
                 icon: ToolbarIcon::Newer,
                 label: format!("Go to page {}", page.name),
@@ -4257,6 +4341,7 @@ mod tests {
             GENERATOR_KIND,
             NETWORK_KIND,
             DIAGNOSTICS_KIND,
+            DIFFERENCE_KIND,
             "builtin.graphics",
         ] {
             let (mut pages, _, _) =

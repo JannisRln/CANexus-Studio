@@ -49,3 +49,59 @@ Not included: favorite messages.
 The Numeric Display and the Calibration Table show their signals in the order of the project. Before, the order after opening a project depended on which file was loaded first.
 
 Code: `signal_favorites.rs`, `signals/favorites.rs`, `signal_picker.rs`, `project_record.rs`. Tests: `signal_favorites::tests`, `favorites_and_used_signals_are_offered_while_the_project_has_them`, `a_j1939_signal_from_the_trace_binds_the_observed_sender`, `explorer_drop_is_atomic_and_scoped_to_the_destination`.
+
+## Bars and thresholds in the Numeric Display (2026-12-30)
+
+REQ-VIEW-002.
+
+- **Bars** in the toolbar shows a bar beside each value. Its range comes from the database (DBC) or from the limits of the ECU variable in the project, there in the unit of the shown value. A signal without either has no bar.
+- **Scale and thresholds…** in the menu of a signal sets another range and up to four thresholds: error below, warning below, warning above, error above. A value at a threshold is still inside.
+- A value beyond a threshold is colored, and the column State says which one, for example "Above 6000". This works without the bars too. The heartbeat still says only whether values arrive.
+- Old values and those of a stopped measurement are gray and pass no threshold. A value outside the range fills the bar to its end; the hint says so.
+- The bar starts at zero if the range has it, otherwise at the start of the range.
+- Scale and thresholds are saved with the signal in the project. Whether the bars are shown is personal. The Calibration Table has no bars: it shows stored values and the limits of the project.
+
+Thresholds are only a display. A trigger is what records or stops something at a limit.
+
+Code: `value_scale.rs`, `value_table.rs`. Tests: `value_scale::tests`, `a_numeric_display_shows_bars_with_the_scale_of_each_signal`.
+
+## XY Plot (2026-12-30)
+
+REQ-VIEW-004; [DEV-DEC-172](DECISIONS.md). The widget **XY Plot** draws signals over another signal instead of over time.
+
+- The first signal is the X axis. **Use as X axis** in the menu of another signal changes that. Signals are added, moved and removed as in Graphics.
+- Signals with the same unit share a scale. Each other unit has its own area above the same X axis.
+- **Pairs** sets which X value belongs to a sample of Y: the one on the line between the X samples before and after it, or the last one before it, for a gear or a state.
+- X has no value in a gap of its samples. The largest gap is three intervals of X, or a number the user sets. Y samples in such a gap are left out, and the line is broken there.
+- Each signal says how many pairs it has, how far they are apart at most, how many samples were left out, and whether older ones are no longer in memory.
+- A signal of another clock than X is not drawn, and its line says so.
+- **Last** limits the plot to the newest seconds. The large point is the newest pair. **Line** joins the points in the order of time.
+- The pointer on a point shows both values, the time and how far the nearest X sample is. A double-click shows the frame of Y in the Trace. The wheel zooms, dragging moves the area, **Fit** shows everything again.
+
+Signals and rules are saved in the project; time range and line are personal. If a signal arrives on several channels, one of them is drawn; a binding to a channel chooses it.
+
+Not included: measured values of an area, and a selection of points.
+
+Code: `xy_plot.rs`. Tests: `xy_plot::tests`, `an_xy_plot_draws_the_other_signals_over_the_first`.
+
+## One time in all plots (2026-12-30)
+
+REQ-WORK-006 (partial). While the pointer is in a Graphics widget, all other visible plots show the same time, also those in other windows:
+
+- Graphics draws its cursor there, and its legend shows the values of that time. A plot that does not show this time keeps its latest values, and one with a pinned cursor keeps that.
+- The XY Plot marks the point that holds at this time in each area. It marks none where the pair was left out.
+- A point under the pointer in an XY Plot gives its time to the other plots in the same way.
+
+With a pinned cursor, the others follow the pinned time while the pointer is in that plot. When the pointer leaves, they show the latest values again. All plots use the one time axis of the signal store; samples of several clocks are named in the plot as before.
+
+Not included: the measurement cursors A and B and the visible time range stay with their plot.
+
+Code: `ProjectGraphics::pointer` in `signals.rs`. Test: `plots_show_the_time_under_the_pointer_of_another_plot`.
+
+## Values at the cursor (2026-12-30)
+
+REQ-VIEW-007. Graphics shows the value of the last sample before the cursor; it never invents one between two samples. The hint of a value in the legend says how long before the cursor this sample is and when the next one comes.
+
+If another sample was due before the cursor, the signal has a warning sign: "No sample here: the value is 2.4 s older than the cursor". It uses the same limit as for stale values: the cycle time of the message where it is known. With a cursor, the warning no longer says whether values arrive now.
+
+Code: `AtCursor` in `plot.rs`. Test: `frame_for_demo_signals_has_bounded_traces_legend_and_cursor_readout`.

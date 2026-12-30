@@ -9,18 +9,28 @@
 //! are information, not alarms.
 
 use canexus_core::{can::CanFrame, event::Observed};
+use canexus_plugin_uds::Exchange;
 
 use crate::{
     dbc_library::DbcSlot,
+    j1939_transport::{completed_transfer, shown_transfer, transports_message, TransferLog},
     plot::format_value,
     trace_projection::same_identity,
-    trace_signals::{decode_frame, FrameSignals, SignalEntry, SignalValue},
+    trace_signals::{decode_frame, decode_transfer, FrameSignals, SignalEntry, SignalValue},
 };
 
 /// Most changes listed in one cell; the rest are counted.
 pub(crate) const MAX_LISTED: usize = 3;
 /// Most signals compared per frame; more are reported as not compared.
 const MAX_COMPARED: usize = 64;
+/// Cell of the reference itself.
+const REFERENCE: &str = "Reference";
+/// Cell of a frame that cannot be compared with the reference.
+pub(crate) const OTHER_MESSAGE: &str = "Other message";
+/// Why a message of several frames has no comparison.
+pub(crate) const NO_PREVIOUS_MESSAGE: &str = "no complete message before this one";
+/// Cell of a frame whose message is compared at its last frame.
+const PART_OF_MESSAGE: &str = "\u{2014}";
 
 /// Result of comparing a frame with the previous occurrence of its message.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,7 +79,24 @@ impl Change {
 
 /// Change of a Fixed row since its previous occurrence; unavailable history
 /// between the two makes it Unknown rather than a comparison across the gap.
-pub(crate) fn row_change(slots: &[DbcSlot], row: &crate::trace_projection::TraceRow<'_>) -> Change {
+/// A J1939 message of several frames is compared at its last frame with the
+/// same message before it.
+pub(crate) fn row_change(
+    slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
+    row: &crate::trace_projection::TraceRow<'_>,
+) -> Change {
+    if transports_message(slots, row.event) {
+        let Some(transfer) = completed_transfer(transfers, row.event) else {
+            return Change::Unknown("only the last frame of a message is compared".to_owned());
+        };
+        let (Some(before), Some(after)) = (transfer.previous(), transfer.payload()) else {
+            return Change::Unknown(NO_PREVIOUS_MESSAGE.to_owned());
+        };
+        let decoded =
+            [before, after].map(|data| decode_transfer(slots, &transfer, data, MAX_COMPARED));
+        return decoded_change(decoded, before, after);
+    }
     if row.previous.is_some() && row.gap_since_previous {
         return Change::Unknown("history gap since the previous occurrence".to_owned());
     }
@@ -176,13 +203,84 @@ pub(crate) fn compare(
         Ok(previous) => previous,
         Err(change) => return change,
     };
-    match (
-        decode_frame(slots, previous, MAX_COMPARED),
-        decode_frame(slots, event, MAX_COMPARED),
-    ) {
-        (FrameSignals::NoMatch, FrameSignals::NoMatch) => {
-            payload_change(previous.value.data(), event.value.data())
+    decoded_change(
+        [previous, event].map(|event| decode_frame(slots, event, MAX_COMPARED)),
+        previous.value.data(),
+        event.value.data(),
+    )
+}
+
+/// What `event` shows against a chosen reference frame. If both belong to
+/// messages of several frames, the whole messages are compared. The result
+/// stands at the last frame, like the name of a message.
+pub(crate) fn reference_text(
+    slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
+    reference: &Observed<CanFrame>,
+    event: &Observed<CanFrame>,
+) -> String {
+    let both = [reference, event].map(|event| shown_transfer(slots, transfers, event));
+    if let [Some(old), Some(new)] = &both {
+        if let (Some(before), Some(after)) = (old.payload(), new.payload()) {
+            return if std::ptr::eq(&**old, &**new) {
+                REFERENCE.to_owned()
+            } else if !old.same_message(new) {
+                OTHER_MESSAGE.to_owned()
+            } else if new.completed_by(event).is_none() {
+                PART_OF_MESSAGE.to_owned()
+            } else {
+                let decoded = [(old, before), (new, after)]
+                    .map(|(transfer, data)| decode_transfer(slots, transfer, data, MAX_COMPARED));
+                decoded_change(decoded, before, after).text()
+            };
         }
+    }
+    let both = [reference, event].map(|event| transfers?.uds.exchange(event));
+    if let [Some(old), Some(new)] = &both {
+        return if std::ptr::eq(&**old, &**new) {
+            REFERENCE.to_owned()
+        } else if old.route != new.route {
+            OTHER_MESSAGE.to_owned()
+        } else if new.frames.last() != Some(&event.id) {
+            PART_OF_MESSAGE.to_owned()
+        } else {
+            exchange_text(old, new)
+        };
+    }
+    if reference.id == event.id {
+        REFERENCE.to_owned()
+    } else if !same_identity(reference, event) {
+        OTHER_MESSAGE.to_owned()
+    } else {
+        compare(slots, Some(reference), event).text()
+    }
+}
+
+/// Difference of two diagnostic requests to one ECU.
+fn exchange_text(old: &Exchange, new: &Exchange) -> String {
+    const OTHER_REQUEST: &str = "Other request";
+    if old.request != new.request {
+        return OTHER_REQUEST.to_owned();
+    }
+    let (Some(before), Some(after)) = (&old.messages, &new.messages) else {
+        return Change::Unknown("the data of this service is not kept".to_owned()).text();
+    };
+    if before.request != after.request {
+        return OTHER_REQUEST.to_owned();
+    }
+    match (&before.response, &after.response) {
+        (Some(before), Some(after)) => payload_change(before, after).text(),
+        (None, None) => Change::Unchanged.text(),
+        (None, Some(_)) => "Answer instead of none".to_owned(),
+        (Some(_), None) => "No answer".to_owned(),
+    }
+}
+
+/// Compares two decoded messages, or their payloads if no DBC defines them.
+fn decoded_change(decoded: [FrameSignals; 2], before: &[u8], after: &[u8]) -> Change {
+    let [old, new] = decoded;
+    match (old, new) {
+        (FrameSignals::NoMatch, FrameSignals::NoMatch) => payload_change(before, after),
         (
             FrameSignals::Matched {
                 message: before_message,
@@ -557,7 +655,7 @@ mod tests {
 
             let mut row = crate::trace_projection::TraceRow::new(&new);
             row.previous = Some(&old);
-            assert_eq!(row_change(&[], &row), expected);
+            assert_eq!(row_change(&[], None, &row), expected);
             assert_eq!(signal_row_change(&[], &row, "Message", "Signal"), expected);
         }
     }

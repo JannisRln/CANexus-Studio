@@ -1,8 +1,11 @@
 //! Named presets of a Trace view (REQ-TRACE-005/027/057): its columns, its
 //! filters and its row colors, each if wanted. They belong to the user: a file
-//! in the state directory of the user keeps them for each project.
+//! in the state directory of the user keeps them for each project. A copy can be
+//! shared with the project ([`shared`]).
 
 use std::path::PathBuf;
+
+mod shared;
 
 use canexus_project::LoadedProject;
 use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
@@ -204,6 +207,45 @@ struct Presets {
     presets: Vec<Preset>,
 }
 
+/// One preset of the menu: a click applies it. `actions` come at the far end,
+/// away from the way to the names.
+fn entry(
+    ui: &mut egui::Ui,
+    name: &str,
+    preset: Result<&Preset, &String>,
+    trace: &mut Trace,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        let end = egui::Layout::right_to_left(egui::Align::Center);
+        ui.with_layout(end, |ui| {
+            actions(ui);
+            let rest = egui::Layout::left_to_right(egui::Align::Center);
+            ui.with_layout(rest, |ui| {
+                let button = egui::Button::new(name).truncate();
+                let apply = ui.add_enabled(preset.is_ok(), button);
+                match preset {
+                    Ok(preset) => {
+                        let parts = preset.parts.label();
+                        let hint = format!("{name} — applies: {parts}");
+                        if apply.on_hover_text(hint).clicked() {
+                            let text = match preset.apply(trace) {
+                                Ok(()) => format!("Preset '{name}' applied"),
+                                Err(error) => format!("Preset not applied: {error}"),
+                            };
+                            trace.tools.notify(text);
+                            ui.close();
+                        }
+                    }
+                    Err(error) => {
+                        apply.on_disabled_hover_text(format!("{name} cannot be used: {error}"));
+                    }
+                }
+            });
+        });
+    });
+}
+
 enum Change {
     /// Replaces the preset of the same name.
     Save(Box<Preset>),
@@ -247,6 +289,7 @@ struct Dialog {
 #[derive(Default)]
 pub(crate) struct TracePresets {
     store: Store<Presets>,
+    shared: shared::Shared,
     dialog: Option<Dialog>,
 }
 
@@ -257,11 +300,27 @@ impl TracePresets {
     }
 
     /// Follows the open project. Call it every frame.
-    pub(crate) fn follow(&mut self, project: Option<&LoadedProject>) {
+    /// `shared` are the files of the project with presets.
+    pub(crate) fn follow<'a>(
+        &mut self,
+        project: Option<&LoadedProject>,
+        shared: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
         self.store.follow(project);
+        self.shared.follow(project, shared);
         if project.is_none() {
             self.dialog = None;
         }
+    }
+
+    /// Changes of the project to be staged. Report each with
+    /// [`Self::shared_accepted`].
+    pub(crate) fn take_shared_changes(&mut self) -> Vec<shared::Change> {
+        self.shared.take_changes()
+    }
+
+    pub(crate) fn shared_accepted(&mut self, result: Result<(), String>) {
+        self.shared.error = result.err();
     }
 
     fn presets(&self) -> &[Preset] {
@@ -275,49 +334,11 @@ impl TracePresets {
             .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None));
         egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
             ui.set_max_width(MENU_WIDTH);
-            let mut delete = None;
-            for preset in self.presets() {
-                ui.push_id(&preset.name, |ui| {
-                    ui.horizontal(|ui| {
-                        let room = ui.available_width() - 32.0;
-                        let name = egui::Button::new(&preset.name).truncate();
-                        let apply = ui
-                            .scope(|ui| {
-                                ui.set_max_width(room);
-                                ui.add(name)
-                            })
-                            .inner
-                            .on_hover_text(format!(
-                                "{} — applies: {}",
-                                preset.name,
-                                preset.parts.label()
-                            ));
-                        if apply.clicked() {
-                            let text = match preset.apply(trace) {
-                                Ok(()) => format!("Preset '{}' applied", preset.name),
-                                Err(error) => format!("Preset not applied: {error}"),
-                            };
-                            trace.tools.notify(text);
-                            ui.close();
-                        }
-                        // At the far end, away from the way to the names.
-                        let end = egui::Layout::right_to_left(egui::Align::Center);
-                        ui.with_layout(end, |ui| {
-                            let label = format!("Delete preset {}", preset.name);
-                            let icon = ToolbarIcon::Delete;
-                            if toolbar_icon(ui, icon, &label, &label, None, true).clicked() {
-                                delete = Some(preset.name.clone());
-                            }
-                        });
-                    });
-                });
-            }
-            if let Some(name) = delete {
-                self.store.change(Change::Delete(name));
-            }
+            self.shared_entries(ui, trace);
+            self.own_entries(ui, trace);
             if let Some(error) = self.store.error() {
                 ds::status(ui, StatusKind::Error, &format!("Presets: {error}"));
-            } else if self.presets().is_empty() {
+            } else if self.presets().is_empty() && self.shared.presets().is_empty() {
                 ui.weak(if ready {
                     "No presets yet"
                 } else {
@@ -329,7 +350,7 @@ impl TracePresets {
                 .add_enabled(ready, egui::Button::new("Save as preset…"))
                 .on_hover_text(
                     "Keeps the columns, filters and colors of this Trace for other Traces of \
-                     this project. Presets stay on this computer.",
+                     this project. A preset stays on this computer until you share it.",
                 )
                 .clicked()
             {
@@ -342,6 +363,74 @@ impl TracePresets {
                 ui.close();
             }
         });
+    }
+
+    /// The presets of the project.
+    fn shared_entries(&mut self, ui: &mut egui::Ui, trace: &mut Trace) {
+        if !self.shared.presets().is_empty() {
+            ui.weak("In the project");
+        }
+        let mut delete = None;
+        for (id, preset) in self.shared.presets() {
+            let name = preset.as_ref().map_or(id, |preset| &preset.name);
+            ui.push_id(("shared", id), |ui| {
+                entry(ui, name, preset.as_ref(), trace, |ui| {
+                    let label = format!("Delete preset {name} from the project");
+                    let hint = format!("{label}. Its file is deleted when you save the project.");
+                    if toolbar_icon(ui, ToolbarIcon::Delete, &label, &hint, None, true).clicked() {
+                        delete = Some(id.clone());
+                    }
+                });
+            });
+        }
+        if let Some(id) = delete {
+            self.shared.delete(id);
+        }
+        if let Some(error) = &self.shared.error {
+            ds::status(ui, StatusKind::Error, &format!("Not shared: {error}"));
+        }
+        if !self.shared.presets().is_empty() && !self.presets().is_empty() {
+            ui.separator();
+            ui.weak("On this computer");
+        }
+    }
+
+    /// The presets of the user.
+    fn own_entries(&mut self, ui: &mut egui::Ui, trace: &mut Trace) {
+        let mut delete = None;
+        let mut share = None;
+        for preset in self.presets() {
+            let name = &preset.name;
+            ui.push_id(name, |ui| {
+                entry(ui, name, Ok(preset), trace, |ui| {
+                    let label = format!("Delete preset {name}");
+                    if toolbar_icon(ui, ToolbarIcon::Delete, &label, &label, None, true).clicked() {
+                        delete = Some(name.clone());
+                    }
+                    let label = if self.shared.contains(name) {
+                        format!("Replace preset {name} in the project")
+                    } else {
+                        format!("Share preset {name} with the project")
+                    };
+                    let hint = format!("{label}. Its file is written when you save the project.");
+                    if toolbar_icon(ui, ToolbarIcon::Export, &label, &hint, None, true).clicked() {
+                        share = Some(preset.clone());
+                    }
+                });
+            });
+        }
+        if let Some(name) = delete {
+            self.store.change(Change::Delete(name));
+        }
+        if let Some(preset) = share {
+            self.shared.error = self.shared.share(&preset).err();
+            if self.shared.error.is_none() {
+                trace.tools.notify(format!(
+                    "Preset '{}' is in the project. Save the project to write it.",
+                    preset.name
+                ));
+            }
+        }
     }
 
     /// The open dialog, if this Trace has opened it.
@@ -435,7 +524,7 @@ mod tests {
         trace_filter_groups::{DbcBinding, FilterGroups, Rule, Target},
         TraceMode,
     };
-    use std::{fs, path::Path, time::Duration};
+    use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
     /// A database path that is absolute on this system.
     fn database() -> PathBuf {
@@ -494,7 +583,7 @@ mod tests {
         let mut presets = TracePresets::default();
         presets.keep_in(directory.to_owned());
         for _ in 0..500 {
-            presets.follow(Some(project));
+            presets.follow(Some(project), std::iter::empty());
             if presets.store.get().is_some() || presets.store.error().is_some() {
                 break;
             }
@@ -610,6 +699,127 @@ mod tests {
 
         let elsewhere = project(&root.path().join("b"), &[]);
         assert!(open(&local, &elsewhere).presets().is_empty());
+    }
+
+    /// Files of the project after the changes of `presets`.
+    fn accept(presets: &mut TracePresets, files: &mut BTreeMap<String, String>) {
+        for (id, table) in presets.take_shared_changes() {
+            match table {
+                Some(table) => files.insert(id, toml::to_string(&table).unwrap()),
+                None => files.remove(&id),
+            };
+        }
+    }
+
+    fn follow(
+        presets: &mut TracePresets,
+        project: &LoadedProject,
+        files: &BTreeMap<String, String>,
+    ) {
+        let files = files.iter().map(|(id, text)| (id.as_str(), text.as_str()));
+        presets.follow(Some(project), files);
+    }
+
+    #[test]
+    fn a_shared_preset_means_the_same_in_another_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let home = project(&root.path().join("a"), &["body", "motor"]);
+        let mut engine = group(1, "Engine", 0x100);
+        let folder = home.instance.context().project_dir().to_owned();
+        engine.pass[0].target.dbc.as_mut().unwrap().path = Some(folder.join("db/motor.dbc"));
+        let mut trace = with_groups(&[engine]);
+        trace.columns.data = false;
+        trace.columns.width_time = 91.5;
+        trace.controls.display.utc = true;
+        trace.controls.get_mut(TraceMode::Fixed).sort = Column::Id;
+        let preset = Preset::of("Motor", Parts::ALL, &trace);
+
+        let mut files = BTreeMap::new();
+        let mut presets = TracePresets::default();
+        follow(&mut presets, &home, &files);
+        presets.shared.share(&preset).unwrap();
+        accept(&mut presets, &mut files);
+        let (id, text) = files.first_key_value().unwrap();
+        assert!(id.starts_with("motor-"), "{id}");
+        for part in ["\"motor\"", "\"db/motor.dbc\"", "width_time = 91.5"] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        assert!(
+            !text.contains("width_id") && !text.contains("chronological"),
+            "{text}"
+        );
+        assert!(text.lines().count() < 32, "{text}");
+
+        let there = project(&root.path().join("b"), &["aux", "body", "motor"]);
+        let mut other = TracePresets::default();
+        follow(&mut other, &there, &files);
+        let [(_, Ok(read))] = other.shared.presets() else {
+            panic!("{:?}", other.shared.presets());
+        };
+        let target = &read.groups[0].pass[0].target;
+        let folder = there.instance.context().project_dir();
+        assert_eq!(target.channel, Some(2));
+        let path = target.dbc.as_ref().unwrap().path.clone();
+        assert_eq!(path, Some(folder.join("db/motor.dbc")));
+        assert_eq!((&read.view, &read.classic), (&preset.view, &preset.classic));
+
+        // The same name replaces the file, and only a deletion removes it.
+        let mut changed = preset.clone();
+        changed.name = "MOTOR".into();
+        changed.parts.colors = false;
+        follow(&mut presets, &home, &files);
+        presets.shared.share(&changed).unwrap();
+        accept(&mut presets, &mut files);
+        follow(&mut presets, &home, &files);
+        let [(id, Ok(read))] = presets.shared.presets() else {
+            panic!("{:?}", presets.shared.presets());
+        };
+        assert_eq!(read, &changed);
+        presets.shared.delete(id.clone());
+        accept(&mut presets, &mut files);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_shared_or_read_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let home = project(&root.path().join("a"), &["body", "motor"]);
+        let mut files = BTreeMap::from([
+            (
+                "a".to_owned(),
+                "schema_version=1\nid='a'\nname='A'\n[parts]".to_owned(),
+            ),
+            (
+                "b".to_owned(),
+                "schema_version=1\nid='b'\nname='B'\ncolour=1\n[parts]".to_owned(),
+            ),
+            (
+                "c".to_owned(),
+                "schema_version=1\nid='x'\nname='C'\n[parts]".to_owned(),
+            ),
+        ]);
+        let mut presets = TracePresets::default();
+        follow(&mut presets, &home, &files);
+        let known = presets.shared.presets();
+        assert!(known[0].1.is_ok(), "{known:?}");
+        assert!(known[1]
+            .1
+            .as_ref()
+            .is_err_and(|error| error.contains("colour")));
+        assert!(known[2].1.is_err());
+
+        let outside = with_groups(&[group(1, "Engine", 0x100)]);
+        let preset = Preset::of("Motor", Parts::ALL, &outside);
+        let error = presets.shared.share(&preset).unwrap_err();
+        assert!(error.contains("outside this project"), "{error}");
+        assert!(presets.take_shared_changes().is_empty());
+
+        // The name of a file starts with a letter.
+        let preset = Preset::of("2 Motors", Parts::ALL, &Trace::default());
+        presets.shared.share(&preset).unwrap();
+        accept(&mut presets, &mut files);
+        assert!(files.keys().all(|id| canexus_project::valid_page_name(id)));
+        assert_eq!(files.len(), 4);
     }
 
     #[test]

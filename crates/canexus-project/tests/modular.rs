@@ -3,7 +3,7 @@ use canexus_project::{
     discovery::Kind,
     load,
     objects::{ObjectEdit, ObjectId},
-    WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
+    ConflictChoices, Keep, WorkspaceDefinition, WorkspaceEdit, WorkspacePage, WorkspaceSaveError,
 };
 use std::{
     fs,
@@ -97,8 +97,20 @@ fn write_set(dir: &Path, id: &str, title: &str) {
         id,
         &format!("name='{title}'\nformula='rpm * 2'"),
     );
+    stage(
+        &mut session,
+        Kind::TracePresets,
+        id,
+        &format!("name='{title}'\n[parts]\ncolors=true"),
+    );
+    stage(
+        &mut session,
+        Kind::Macros,
+        id,
+        &format!("name='{title}'\nsteps=[{{run='measurement.start'}}, {{wait_ms=5}}]"),
+    );
     session.save().unwrap();
-    assert_eq!(session.outcomes().len(), 7);
+    assert_eq!(session.outcomes().len(), 9);
     WorkspaceEdit::open(&project)
         .unwrap()
         .save(Some(&page(id, title)))
@@ -123,7 +135,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
             write_set(root, id, title);
             git(root, &["add", "."]);
             let diff = git(root, &["diff", "--cached", "--name-only"]);
-            assert_eq!(diff.lines().count(), 8);
+            assert_eq!(diff.lines().count(), 10);
             let own = |p: &str| {
                 p.ends_with(&format!("/{id}.toml"))
                     || p.ends_with(&format!("/pages/{id}/page.toml"))
@@ -137,7 +149,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
     for bytes in ["first", "rebuilt"] {
         fs::write(a.join("build/app.elf"), bytes).unwrap();
         let loaded = load(&project).unwrap();
-        assert_eq!(loaded.objects.files().len(), 14);
+        assert_eq!(loaded.objects.files().len(), 18);
         assert_eq!(loaded.resources.len(), 1);
         assert_eq!(loaded.resources[0].path, a.join("build/app.elf"));
         assert!(loaded.definition.resources.is_empty());
@@ -154,7 +166,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
     }
     assert_eq!(
         load(&b.join("canexus.toml")).unwrap().objects.files().len(),
-        7
+        9
     );
 }
 
@@ -189,7 +201,7 @@ fn moved_project_reopens_and_saves_without_using_the_old_location() {
 
     let manifest = moved.join("canexus.toml");
     let (loaded, mut edit) = WorkspaceEdit::open_project(&manifest).unwrap();
-    assert_eq!(loaded.objects.files().len(), 7);
+    assert_eq!(loaded.objects.files().len(), 9);
     assert_eq!(loaded.resources.len(), 1);
     assert_eq!(loaded.resources[0].path, moved.join("build/app.elf"));
     assert_eq!(
@@ -268,10 +280,29 @@ fn multiple_roots_preserve_origin_comments_and_dirty_conflicts() {
     draft.insert("name".into(), "C".into());
     session.stage(key.clone(), Some(draft)).unwrap();
     fs::write(&path, text).unwrap();
-    assert!(session.save().is_err());
-    fs::remove_file(path).unwrap();
-    assert!(session.save().is_err());
+    let conflicts = |session: &mut ObjectEdit| match session.save().unwrap_err() {
+        WorkspaceSaveError::Conflicts(conflicts) => conflicts,
+        error => panic!("{error}"),
+    };
+    let found = conflicts(&mut session);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "old/motor.toml");
+    assert_eq!(found[0].field, "name");
+    assert_eq!(found[0].disk.as_deref(), Some("\"A\""));
+    fs::remove_file(&path).unwrap();
+    let found = conflicts(&mut session);
+    assert_eq!((found[0].field.as_str(), &found[0].disk), ("", &None));
     assert!(session.drafts().contains_key(&key));
+    for (keep, exists) in [(Keep::Disk, false), (Keep::Mine, true)] {
+        let mut session = session.clone();
+        let mut choices = ConflictChoices::default();
+        choices.choose(found[0].clone(), keep);
+        session.resolve(choices);
+        session.save().unwrap();
+        assert!(session.drafts().is_empty());
+        assert_eq!(path.exists(), exists);
+        assert_eq!(session.baseline().files().contains_key(&key), exists);
+    }
     WorkspaceEdit::open(&manifest)
         .unwrap()
         .save(Some(&page("main", "First")))

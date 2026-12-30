@@ -61,7 +61,7 @@ fn is_transport_id(id: CanId) -> bool {
 #[derive(Debug, Eq, PartialEq)]
 enum End {
     /// Sequence of the last frame and the whole payload.
-    Complete { last: u64, payload: Vec<u8> },
+    Complete { last: u64, payload: Arc<[u8]> },
     Incomplete {
         received: usize,
         reason: Interruption,
@@ -79,7 +79,13 @@ pub(crate) struct Transfer {
     length: usize,
     transport: Transport,
     end: End,
+    /// Payload of the transfer of the same message before this one, if no
+    /// message between them is missing.
+    previous: Option<Arc<[u8]>>,
 }
+
+/// Source, channel, group, sender and destination of a message.
+type Identity = (SourceId, ChannelId, Pgn, u8, u8);
 
 impl Transfer {
     fn complete(source: SourceId, message: Message<'_>) -> Option<Self> {
@@ -93,8 +99,9 @@ impl Transfer {
             transport: *message.transport?,
             end: End::Complete {
                 last: message.last.id.sequence,
-                payload: message.payload.into_owned(),
+                payload: message.payload.into_owned().into(),
             },
+            previous: None,
         })
     }
 
@@ -111,6 +118,7 @@ impl Transfer {
                 received: transfer.received,
                 reason: transfer.reason,
             },
+            previous: None,
         }
     }
 
@@ -138,6 +146,53 @@ impl Transfer {
             End::Complete { last, payload } if *last == event.id.sequence => Some(payload),
             _ => None,
         }
+    }
+
+    /// The whole payload of a complete transfer.
+    pub(crate) fn payload(&self) -> Option<&[u8]> {
+        match &self.end {
+            End::Complete { payload, .. } => Some(payload),
+            End::Incomplete { .. } => None,
+        }
+    }
+
+    fn identity(&self) -> Identity {
+        (
+            self.source,
+            self.channel,
+            self.pgn,
+            self.sender,
+            self.destination,
+        )
+    }
+
+    /// Whether both transfers carry the same message between the same nodes.
+    pub(crate) fn same_message(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+
+    /// The payload of the same message before this one.
+    pub(crate) fn previous(&self) -> Option<&[u8]> {
+        self.previous.as_deref()
+    }
+
+    /// The bytes of the data packet `event` that differ from the same place in
+    /// the message before, one bit per byte of the frame. `None` if there is
+    /// nothing to compare with.
+    pub(crate) fn changed_bytes(&self, event: &Observed<CanFrame>) -> Option<u64> {
+        const PACKET_BYTES: usize = 7;
+        if (event.value.id().raw() >> 16) & 0xFF != 0xEB {
+            return None;
+        }
+        let (number, data) = event.value.data().split_first()?;
+        let start = usize::from(*number).checked_sub(1)? * PACKET_BYTES;
+        let (before, length) = (self.previous()?, self.payload()?.len());
+        let changed = (start..length)
+            .zip(data)
+            .filter(|&(place, byte)| before.get(place) != Some(byte))
+            // The packet number is the first byte of the frame.
+            .fold(0, |changed, (place, _)| changed | 2 << (place - start));
+        Some(changed)
     }
 
     /// The DBC message of the transferred group, by the same rule as for a
@@ -239,6 +294,9 @@ struct Links {
     frames: HashMap<FrameKey, Arc<Transfer>>,
     /// Oldest first.
     order: VecDeque<Arc<Transfer>>,
+    /// The last frame and the payload that came last for each message of
+    /// `order`.
+    latest: HashMap<Identity, (u64, Arc<[u8]>)>,
     linked: usize,
     /// Transfers added so far.
     added: u64,
@@ -288,16 +346,42 @@ impl TransferLog {
     /// Changes when frames that are already stored turn out to belong
     /// together.
     pub(crate) fn relations_revision(&self) -> u64 {
-        self.links().added.wrapping_add(self.uds.published())
+        [
+            self.uds.published(),
+            self.canopen.revision(),
+            self.canopen.sdo_revision(),
+            self.xcp.answered(),
+        ]
+        .into_iter()
+        .fold(self.links().added, u64::wrapping_add)
     }
 
-    fn add(&self, transfer: Transfer, limit: usize) {
-        let transfer = Arc::new(transfer);
+    /// The next transfers have no known transfer before them.
+    fn interrupt(&self) {
+        self.links().latest.clear();
+    }
+
+    fn add(&self, mut transfer: Transfer, limit: usize) {
         let key = |transfer: &Transfer, sequence| {
             let source = transfer.source;
             (RawEventId { source, sequence }, transfer.channel)
         };
         let mut links = self.links();
+        let identity = transfer.identity();
+        transfer.previous = match &transfer.end {
+            End::Complete { last, payload } => {
+                let latest = links.latest.insert(identity, (*last, Arc::clone(payload)));
+                // A replay can start again with earlier frames.
+                latest.filter(|(before, _)| before < last)
+            }
+            // A message is missing here.
+            End::Incomplete { .. } => {
+                links.latest.remove(&identity);
+                None
+            }
+        }
+        .map(|(_, payload)| payload);
+        let transfer = Arc::new(transfer);
         for sequence in transfer.sequences() {
             let key = key(&transfer, sequence);
             links.frames.insert(key, Arc::clone(&transfer));
@@ -309,6 +393,14 @@ impl TransferLog {
             let Some(oldest) = links.order.pop_front() else {
                 break;
             };
+            let identity = oldest.identity();
+            if let (Some((_, latest)), End::Complete { payload, .. }) =
+                (links.latest.get(&identity), &oldest.end)
+            {
+                if Arc::ptr_eq(latest, payload) {
+                    links.latest.remove(&identity);
+                }
+            }
             for sequence in oldest.sequences() {
                 let key = key(&oldest, sequence);
                 links.linked -= 1;
@@ -458,6 +550,7 @@ impl TransferCollector {
 
     /// Frames are missing at this position.
     pub(crate) fn note_gap(&mut self) {
+        self.log.interrupt();
         self.log.external.interrupt();
         self.canopen.interrupt(&self.log.canopen);
         self.xcp.interrupt();
@@ -470,6 +563,7 @@ impl TransferCollector {
 
     /// Forgets transfers in progress and all nodes after a position jump.
     pub(crate) fn restart(&mut self) {
+        self.log.interrupt();
         self.log.external.interrupt();
         self.canopen.interrupt(&self.log.canopen);
         self.xcp.interrupt();
@@ -494,6 +588,12 @@ pub(crate) fn shown_transfer(
     transfers?
         .get(event)
         .filter(|_| is_j1939_channel(slots, event.channel))
+}
+
+/// Whether `event` only transports a part of messages of a J1939 channel, so
+/// that its own bytes cannot be compared with those of another frame.
+pub(crate) fn transports_message(slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+    is_transport(event) && is_j1939_channel(slots, event.channel)
 }
 
 /// The transfer that `event` completes; its message gives the frame its name

@@ -4,7 +4,11 @@
 //! filters, sorting, Fixed mode, search and export cover all of them and not
 //! only the page on screen (REQ-CAN-007, REQ-TRACE-047).
 
-use std::{collections::VecDeque, mem::size_of, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    mem::size_of,
+    sync::Arc,
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -15,7 +19,7 @@ use canexus_core::{
     SourceId,
 };
 
-use crate::capture::ROW_LIMIT;
+use crate::{capture::ROW_LIMIT, timing_section::ReplayOrder};
 
 /// Most frames kept; the oldest are released first.
 pub(crate) const WINDOW_FRAMES: usize = 256 * 1024;
@@ -86,6 +90,8 @@ pub(crate) struct ReplayWindow {
     provenances: Provenances,
     admitted: u64,
     renumbered: bool,
+    /// Numbers of the frames after a gap in the file.
+    gaps: Arc<BTreeSet<u64>>,
 }
 
 impl ReplayWindow {
@@ -99,6 +105,7 @@ impl ReplayWindow {
             provenances: Provenances::default(),
             admitted: 0,
             renumbered: false,
+            gaps: Arc::default(),
         }
     }
 
@@ -115,6 +122,23 @@ impl ReplayWindow {
         self.admitted
     }
 
+    /// Records of the file before the frame with this number are missing.
+    pub(crate) fn note_gap(&mut self, sequence: u64) {
+        let oldest = self.history.oldest().map_or(0, |id| id.sequence);
+        let gaps = Arc::make_mut(&mut self.gaps);
+        while gaps.first().is_some_and(|&gap| gap < oldest) {
+            gaps.pop_first();
+        }
+        gaps.insert(sequence);
+    }
+
+    pub(crate) fn order(&self) -> ReplayOrder {
+        ReplayOrder {
+            gaps: Arc::clone(&self.gaps),
+            renumbered: self.renumbered,
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.history.stats().retained_events
     }
@@ -128,6 +152,7 @@ impl ReplayWindow {
         self.history = TraceHistory::new(self.history.source(), self.limits);
         self.provenances = Provenances::default();
         self.renumbered = false;
+        self.gaps = Arc::default();
     }
 
     /// Adds `frames` and releases the oldest ones beyond the limit.

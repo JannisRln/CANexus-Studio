@@ -34,7 +34,7 @@ See the delivery report for the commands actually run and their results. Pure un
 * No native X11/UIA step exercises bookmarking itself (creating, jumping, marker). Existing fixtures were only checked for unchanged behaviour; a new acceptance phase is still needed, ideally with `CANEXUS_TEST_RETENTION_BATCHES` to cover "no longer retained".
 * Replay sequences are per replay session; after a seek the window restarts, so bookmarks of a recording rely on the player emitting the same sequence for the same frame. This has not been verified for seek or range playback.
 * Time in the list is relative to the first frame (or raw clock time marked `~`); it does not follow the view's Absolute/Delta mode.
-* Bookmarks do not yet jump the Plot cursor or other panels (cross-panel jump-to-time of REQ-TRACE-020).
+* Bookmarks jump only in the Trace. From there, "Show in Graphics" goes to a plot, also by time ([DEV-032](DEV-032-desktop-record-replay.md#trace-and-graphics-on-different-pages-2026-12-29)).
 * Bookmarks of imported (converted) logs are session-only.
 * Jumping inside an active whole-history query result is not supported (notice only); locating the row's page in the query result is future work.
 * Ctrl+B is not yet in the configurable command dispatcher.

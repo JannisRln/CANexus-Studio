@@ -7,7 +7,7 @@ pub mod session;
 pub mod sim;
 mod transaction;
 use canexus_core::protocol_plugin::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
-pub use transaction::{Catalog, Exchange, Route};
+pub use transaction::{Catalog, Exchange, Messages, Route};
 
 pub struct Uds;
 impl ProtocolPlugin for Uds {

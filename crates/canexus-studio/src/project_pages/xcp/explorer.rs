@@ -1220,6 +1220,7 @@ fn add_menu(ui: &mut egui::Ui, ecu: Option<&str>, id: usize, enabled: bool, acti
                         DisplayKind::Graphics => "plot",
                         DisplayKind::Numeric => "values",
                         DisplayKind::Calibration => "calibration",
+                        DisplayKind::Xy => "XY plot",
                     };
                     if ui.button(format!("{title} · {kind}")).clicked() {
                         actions.add = Some((id, *panel));

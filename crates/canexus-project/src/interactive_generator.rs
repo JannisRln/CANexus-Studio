@@ -11,6 +11,7 @@ use canexus_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    conflicts::Resolver,
     generator_sequence::{SequenceConfig, MAX_SEQUENCES},
     interactive_generator_binding::is_definition_id,
     new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
@@ -371,29 +372,28 @@ fn patch_payload(original: &str, desired: &str) -> Result<String, String> {
     Ok(edited)
 }
 
-/// Three-way merge for supported provider payloads. Unknown schemas remain opaque.
+/// Three-way merge for supported provider payloads. `None` if a text is no
+/// valid generator, or if the combination is not.
 pub(crate) fn merge_payload(
+    resolver: &mut Resolver<'_>,
     original: &str,
     desired: &str,
     external: &str,
-) -> Result<String, String> {
-    for text in [original, desired, external] {
-        GeneratorConfig::decode(text)?;
-    }
-    let parse = |text| toml::from_str::<toml::Value>(text).map_err(|error| error.to_string());
-    let original = parse(original)?;
-    let desired = parse(desired)?;
-    let current = parse(external)?;
+) -> Option<String> {
+    let parse = |text| {
+        GeneratorConfig::decode(text).ok()?;
+        toml::from_str::<toml::Value>(text).ok()
+    };
     let merged = crate::page_storage::merge_value(
-        Some(&original),
-        Some(&desired),
-        Some(&current),
-        "generator",
-    )?
-    .ok_or("missing merged generator")?;
-    let text = toml::to_string(&merged).map_err(|error| error.to_string())?;
-    GeneratorConfig::decode(&text)?;
-    patch_payload(external, &text)
+        resolver,
+        Some(&parse(original)?),
+        Some(&parse(desired)?),
+        Some(&parse(external)?),
+        "configuration.generator",
+    )?;
+    let text = toml::to_string(&merged).ok()?;
+    GeneratorConfig::decode(&text).ok()?;
+    patch_payload(external, &text).ok()
 }
 
 impl MessageConfig {

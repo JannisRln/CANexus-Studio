@@ -403,9 +403,9 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), COMMANDS.len());
         assert!(names.iter().all(|name| !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || b"._".contains(&byte))));
+            && name.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || b"._".contains(&byte))));
         let keymap = Keymap::new(Custom::default());
         for command in COMMANDS {
             assert_eq!(keymap.keys(command.id), default_keys(command.id));

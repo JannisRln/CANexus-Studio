@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item};
 
+use crate::conflicts::Resolver;
 use crate::places::{self, first, Place, Places, Side};
 use crate::widget_objects::Objects;
 use crate::workspace::{
@@ -21,10 +22,10 @@ use crate::workspace::{
     PageHead, MAX_TOTAL_CONFIG_BYTES,
 };
 use crate::{
-    input, read_project_text, widget_objects, widget_payload, Diagnostic, DiagnosticCode,
-    LoadError, ProjectFileAction, ProjectFileOutcome, ProjectInstance, Severity, WidgetInstance,
-    WorkspaceDefinition, WorkspacePage, WorkspaceSaveError, WorkspaceSaveOutcome,
-    MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+    input, read_project_text, widget_objects, widget_payload, ConflictChoices, Diagnostic,
+    DiagnosticCode, Keep, LoadError, ProjectFileAction, ProjectFileOutcome, ProjectInstance,
+    Severity, WidgetInstance, WorkspaceDefinition, WorkspacePage, WorkspaceSaveError,
+    WorkspaceSaveOutcome, MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
 
 const MAX_DIRECTORY_ENTRIES: usize = 1024;
@@ -257,6 +258,8 @@ pub(crate) struct PageStore {
     /// Files that are no part of a page.
     ignored: Vec<Diagnostic>,
     pending: Option<PendingSave>,
+    /// Decisions for the conflicts of the next save.
+    choices: ConflictChoices,
 }
 
 /// The files of one page: its name, `page.toml` and the widgets.
@@ -479,6 +482,13 @@ impl PageStore {
         Ok(store)
     }
 
+    /// Every used file by its path relative to the project folder.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = (String, &str)> {
+        self.files
+            .iter()
+            .map(|(key, file)| (format!("{}/{key}.toml", file.root), file.text.as_str()))
+    }
+
     /// The pages by their order, with the widget files of each.
     fn pages(&self) -> Vec<Folder<'_>> {
         let mut pages: BTreeMap<&str, (Option<&PageHead>, Vec<_>)> = BTreeMap::new();
@@ -648,6 +658,14 @@ impl PageStore {
 
     /// Validates the complete proposed page graph without publishing files.
     /// The caller must hold the cooperating project writer lock.
+    pub(crate) fn choices(&self) -> &ConflictChoices {
+        &self.choices
+    }
+
+    pub(crate) fn resolve(&mut self, choices: ConflictChoices) {
+        self.choices = choices;
+    }
+
     pub(crate) fn preflight_locked(
         &self,
         project: &Path,
@@ -694,7 +712,7 @@ impl PageStore {
             self.prepare(desired)?
         };
         if current.files != self.files {
-            candidate = merge_stores(self, &candidate, current)?;
+            candidate = merge_stores(self, &candidate, current, &self.choices)?;
             // Contradictions that Git may leave are refused here, because the
             // person who saves can still decide.
             let (merged, known) = (candidate.view()?, current.view()?);
@@ -1208,25 +1226,120 @@ pub(crate) fn writer_lock(project: &Path) -> Result<WriterLock, WorkspaceSaveErr
     Ok(WriterLock(file))
 }
 
-fn merge_stores(
+/// The files of one page, or of one widget with its objects.
+type Files<'a> = BTreeMap<&'a Key, &'a PageFile>;
+
+/// Text of all files, to tell one state from another. `None` without files.
+fn whole(files: &Files<'_>) -> Option<String> {
+    let texts: Vec<_> = files.values().map(|file| file.text.as_str()).collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+/// A page or widget that one side deleted and the other one changed, or a page
+/// that both sides added, is kept or dropped as a whole.
+fn whole_choices(
     baseline: &PageStore,
     draft: &PageStore,
     disk: &PageStore,
-) -> Result<PageStore, WorkspaceSaveError> {
+    resolver: &mut Resolver<'_>,
+) -> BTreeMap<Key, Keep> {
+    fn files<'a>(store: &'a PageStore, keep: &dyn Fn(&Key) -> bool) -> Files<'a> {
+        store.files.iter().filter(|(key, _)| keep(key)).collect()
+    }
+    let mut chosen = BTreeMap::new();
+    let mut decide = |head: &Key, name: &str, keep: &dyn Fn(&Key) -> bool| {
+        let [a, b, c] = [baseline, draft, disk].map(|store| files(store, keep));
+        if b == a || c == a || b == c {
+            return false;
+        }
+        let has = |files: &Files<'_>| files.contains_key(head);
+        let added = a.is_empty() && has(&b) && has(&c) && head.file == PAGE;
+        if !(added || has(&a) && has(&b) != has(&c)) {
+            return false;
+        }
+        let root = [&a, &b, &c]
+            .into_iter()
+            .find_map(|files| files.values().next())
+            .map_or("", |file| file.root.as_str());
+        resolver.path = format!("{root}/{name}");
+        let side = resolver.pick("", whole(&b), whole(&c));
+        chosen.extend(
+            [a, b, c]
+                .iter()
+                .flat_map(|files| files.keys())
+                .map(|key| ((*key).clone(), side)),
+        );
+        true
+    };
+    let keys: BTreeSet<_> = [baseline, draft, disk]
+        .into_iter()
+        .flat_map(|store| store.files.keys())
+        .collect();
+    let pages: BTreeSet<_> = keys.iter().map(|key| key.page.as_str()).collect();
+    for page in pages {
+        if decide(&Key::head(page), page, &|key| key.page == page) {
+            continue;
+        }
+        for widget in keys
+            .iter()
+            .filter(|key| key.page == page && key.file != PAGE && key.owner().is_none())
+        {
+            decide(widget, &format!("{widget}.toml"), &|key| {
+                key.page == page
+                    && (key.file == widget.file
+                        || key.owner().is_some_and(|(owner, _)| owner == widget.file))
+            });
+        }
+    }
+    chosen
+}
+
+/// Whose order of the pages is kept if both sides changed it.
+fn order_choice(
+    baseline: &PageStore,
+    draft: &PageStore,
+    disk: &PageStore,
+    resolver: &mut Resolver<'_>,
+) -> Option<Keep> {
     let order = |store: &PageStore, key: &Key| {
         let head = store.files.get(key).and_then(PageFile::head);
         head.map(|head| head.order)
     };
-    let order_changed = |store: &PageStore| {
+    let changed = |store: &PageStore| {
         baseline.files.keys().any(|key| {
             order(store, key).is_some_and(|new| order(baseline, key).is_some_and(|old| old != new))
         })
     };
-    if order_changed(draft) && order_changed(disk) {
-        return Err(WorkspaceSaveError::Edit(
-            "conflicting page reorder; resolve the order explicitly".into(),
-        ));
+    if !changed(draft) || !changed(disk) {
+        return None;
     }
+    let names = |store: &PageStore| {
+        let mut pages: Vec<_> = store
+            .files
+            .iter()
+            .filter_map(|(key, file)| Some((key.page.as_str(), file.head()?.order)))
+            .collect();
+        pages.sort_by_key(|(page, order)| sort_key(page, *order));
+        let names: Vec<_> = pages.into_iter().map(|(page, _)| page).collect();
+        names.join(", ")
+    };
+    let (mine, other) = (names(draft), names(disk));
+    if mine == other {
+        return Some(Keep::Disk);
+    }
+    resolver.path = baseline.roots.first().cloned().unwrap_or_default();
+    Some(resolver.pick("order of the pages", Some(mine), Some(other)))
+}
+
+fn merge_stores(
+    baseline: &PageStore,
+    draft: &PageStore,
+    disk: &PageStore,
+    choices: &ConflictChoices,
+) -> Result<PageStore, WorkspaceSaveError> {
+    let mut resolver = Resolver::new(choices);
+    let whole = whole_choices(baseline, draft, disk, &mut resolver);
+    let order = order_choice(baseline, draft, disk, &mut resolver);
     let keys: BTreeSet<_> = baseline
         .files
         .keys()
@@ -1237,34 +1350,50 @@ fn merge_stores(
         roots: baseline.roots.clone(),
         ..PageStore::default()
     };
-    let has = |store: &PageStore, page: &str| store.files.keys().any(|key| key.page == page);
     for key in keys {
         let original = baseline.files.get(key);
         let desired = draft.files.get(key);
         let external = disk.files.get(key);
-        let page = key.page.as_str();
-        if !has(baseline, page) && has(draft, page) && has(disk, page) {
-            return Err(WorkspaceSaveError::Edit(format!(
-                "page {page}: file name was independently created"
-            )));
-        }
-        let file = if desired == original {
+        let order = order.filter(|_| key.file == PAGE);
+        let file = if let Some(side) = whole.get(key) {
+            match side {
+                Keep::Mine => desired.cloned(),
+                Keep::Disk => external.cloned(),
+            }
+        } else if let (Some(original), Some(desired), Some(external), true) = (
+            original,
+            desired,
+            external,
+            order.is_some() || (desired != original && external != original && desired != external),
+        ) {
+            resolver.path = format!("{}/{key}.toml", external.root);
+            Some(merge_file(
+                key,
+                original,
+                desired,
+                external,
+                order,
+                &mut resolver,
+            )?)
+        } else if desired == original || desired == external {
             external.cloned()
-        } else if external == original || desired == external {
+        } else if external == original {
             desired.cloned()
-        } else if let (Some(original), Some(desired), Some(external)) =
-            (original, desired, external)
-        {
-            Some(merge_file(key, original, desired, external)?)
         } else {
-            return Err(WorkspaceSaveError::Edit(format!(
-                "page {page}: conflicting addition, deletion or edit"
-            )));
+            let root = external.or(desired).or(original);
+            let root = root.map_or("", |file| file.root.as_str());
+            resolver.path = format!("{root}/{key}.toml");
+            let text = |file: Option<&PageFile>| file.map(|file| file.text.clone());
+            match resolver.pick("", text(desired), text(external)) {
+                Keep::Mine => desired.cloned(),
+                Keep::Disk => external.cloned(),
+            }
         };
         if let Some(file) = file {
             merged.files.insert(key.clone(), file);
         }
     }
+    resolver.finish()?;
     Ok(merged)
 }
 
@@ -1273,18 +1402,36 @@ fn merge_file(
     original: &PageFile,
     desired: &PageFile,
     external: &PageFile,
+    order: Option<Keep>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<PageFile, WorkspaceSaveError> {
     let path = key.path();
-    let value = |file: &PageFile| table(&path, &file.content.text()).map(Value::Table);
+    let value = |file: &PageFile| table(&path, &file.content.text());
+    let (before, mut mine, mut other) = (value(original)?, value(desired)?, value(external)?);
+    if let Some(side) = order {
+        // The order is decided for all pages together. The side that is not
+        // kept counts as unchanged.
+        let dropped = match side {
+            Keep::Mine => &mut other,
+            Keep::Disk => &mut mine,
+        };
+        dropped.remove("order");
+        if let Some(order) = before.get("order") {
+            dropped.insert("order".into(), order.clone());
+        }
+    }
+    let open = resolver.open();
     let merged = merge_value(
-        Some(&value(original)?),
-        Some(&value(desired)?),
-        Some(&value(external)?),
-        PAGE,
-    )
-    .map_err(|field| {
-        WorkspaceSaveError::Edit(format!("{}: conflicting field {field}", path.display()))
-    })?;
+        resolver,
+        Some(&Value::Table(before)),
+        Some(&Value::Table(mine)),
+        Some(&Value::Table(other)),
+        "",
+    );
+    if resolver.open() != open {
+        // Not all decided: the result is not used.
+        return Ok(external.clone());
+    }
     let Some(Value::Table(merged)) = merged else {
         return Err(invalid(&path, "invalid merged page").into());
     };
@@ -1301,45 +1448,57 @@ fn merge_file(
 
 /// Merge only proven independent keys. Array entries are matched by stable
 /// identity and unchanged ordering; arbitrary concurrent sequence edits
-/// are deliberately refused rather than guessed.
+/// are deliberately left to the user rather than guessed.
 pub(crate) fn merge_value(
+    resolver: &mut Resolver<'_>,
     original: Option<&Value>,
     desired: Option<&Value>,
     external: Option<&Value>,
     field: &str,
-) -> Result<Option<Value>, String> {
+) -> Option<Value> {
     if desired == original || desired == external {
-        return Ok(external.cloned());
+        return external.cloned();
     }
     if external == original {
-        return Ok(desired.cloned());
+        return desired.cloned();
     }
-    if field.ends_with(".configuration") {
+    if field == "configuration" {
         if let (Some(Value::String(a)), Some(Value::String(b)), Some(Value::String(c))) =
             (original, desired, external)
         {
-            return crate::widget_payload::merge(a, b, c)
-                .unwrap_or_else(|| crate::interactive_generator::merge_payload(a, b, c))
-                .map(|text| Some(Value::String(text)))
-                .map_err(|detail| format!("{field}: {detail}"));
-        }
-    }
-    if field.ends_with(".place") {
-        // The parts of a place have no meaning without each other.
-        return Err(field.to_owned());
-    }
-    if let (Some(Value::Table(a)), Some(Value::Table(b)), Some(Value::Table(c))) =
-        (original, desired, external)
-    {
-        let keys: BTreeSet<_> = a.keys().chain(b.keys()).chain(c.keys()).collect();
-        let mut table = Table::new();
-        for key in keys {
-            let path = format!("{field}.{key}");
-            if let Some(value) = merge_value(a.get(key), b.get(key), c.get(key), &path)? {
-                table.insert(key.clone(), value);
+            let open = resolver.open();
+            let merged = crate::widget_payload::merge(resolver, a, b, c)
+                .or_else(|| crate::interactive_generator::merge_payload(resolver, a, b, c));
+            if let Some(text) = merged {
+                return Some(Value::String(text));
+            }
+            if resolver.open() != open {
+                return external.cloned();
             }
         }
-        return Ok(Some(Value::Table(table)));
+    }
+    let inner = |name: &str| {
+        if field.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{field}.{name}")
+        }
+    };
+    // The parts of a place have no meaning without each other.
+    if field != "place" {
+        if let (Some(Value::Table(a)), Some(Value::Table(b)), Some(Value::Table(c))) =
+            (original, desired, external)
+        {
+            let keys: BTreeSet<_> = a.keys().chain(b.keys()).chain(c.keys()).collect();
+            let mut table = Table::new();
+            for key in keys {
+                let (a, b, c) = (a.get(key), b.get(key), c.get(key));
+                if let Some(value) = merge_value(resolver, a, b, c, &inner(key)) {
+                    table.insert(key.clone(), value);
+                }
+            }
+            return Some(Value::Table(table));
+        }
     }
     if let (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c))) =
         (original, desired, external)
@@ -1351,17 +1510,18 @@ pub(crate) fn merge_value(
                 id.is_some() && id == identity(b) && id == identity(c)
             })
         {
-            let mut array = Vec::with_capacity(a.len());
-            for ((a, b), c) in a.iter().zip(b).zip(c) {
-                let path = format!("{field}.{}", identity(a).unwrap_or("?"));
-                let value =
-                    merge_value(Some(a), Some(b), Some(c), &path)?.ok_or_else(|| path.clone())?;
-                array.push(value);
-            }
-            return Ok(Some(Value::Array(array)));
+            let entries = a.iter().zip(b).zip(c).filter_map(|((a, b), c)| {
+                let field = inner(identity(a).unwrap_or("?"));
+                merge_value(resolver, Some(a), Some(b), Some(c), &field)
+            });
+            return Some(Value::Array(entries.collect()));
         }
     }
-    Err(field.to_owned())
+    let text = |value: Option<&Value>| value.map(ToString::to_string);
+    match resolver.pick(field, text(desired), text(external)) {
+        Keep::Mine => desired.cloned(),
+        Keep::Disk => external.cloned(),
+    }
 }
 
 /// Retain a longest in-order subsequence of existing pages. Only newly
@@ -1499,7 +1659,16 @@ fn edit_file(
 }
 
 /// Tables with one entry per name chosen by the user, without own order.
-const SORTED_TABLES: [&str; 5] = ["contracts", "metadata", "rates", "signals", "values"];
+const SORTED_TABLES: [&str; 8] = [
+    "aliases",
+    "contracts",
+    "inputs",
+    "labels",
+    "metadata",
+    "rates",
+    "signals",
+    "values",
+];
 
 /// Adds an entry before the first greater name. Existing entries keep their
 /// order, comments and form. Two people who add different entries then
@@ -1529,6 +1698,51 @@ pub(crate) fn insert_sorted(target: &mut toml_edit::Table, name: &str, mut item:
     }
 }
 
+/// Tables of an item in the order in which they are written, if their
+/// positions are the same.
+fn each_table(item: &mut Item, visit: &mut impl FnMut(&mut toml_edit::Table)) {
+    fn walk(table: &mut toml_edit::Table, visit: &mut impl FnMut(&mut toml_edit::Table)) {
+        visit(table);
+        for (_, item) in table.iter_mut() {
+            each_table(item, visit);
+        }
+    }
+    match item {
+        Item::Table(table) => walk(table, visit),
+        Item::ArrayOfTables(tables) => tables.iter_mut().for_each(|table| walk(table, visit)),
+        _ => {}
+    }
+}
+
+/// Writes all tables of an item together at one place. Positions from
+/// another document mean nothing here: they spread the tables over the file.
+fn place(item: &mut Item, position: isize) {
+    each_table(item, &mut |table| {
+        if table.position().is_some() {
+            table.set_position(Some(position));
+        }
+    });
+}
+
+/// The place of the first table of an item.
+fn first_position(item: &mut Item) -> Option<isize> {
+    let mut first = None;
+    each_table(item, &mut |table| first = first.or(table.position()));
+    first
+}
+
+/// Adds an entry behind everything the table has.
+fn insert_last(target: &mut toml_edit::Table, key: &str, mut item: Item) {
+    let mut last = target.position();
+    for (_, item) in target.iter_mut() {
+        each_table(item, &mut |table| last = last.max(table.position()));
+    }
+    if let Some(last) = last {
+        place(&mut item, last);
+    }
+    target.insert(key, item);
+}
+
 pub(crate) fn patch_table(
     target: &mut toml_edit::Table,
     replacement: &toml_edit::Table,
@@ -1546,6 +1760,7 @@ pub(crate) fn patch_table(
             continue;
         };
         if let Some(existing) = target.get_mut(key) {
+            let position = first_position(existing);
             if let (Some(a), Some(b), Some(old), Some(new)) = (
                 before.get(key).and_then(Value::as_table),
                 value.as_table(),
@@ -1573,7 +1788,7 @@ pub(crate) fn patch_table(
                 if a.len() == b.len()
                     && a.iter()
                         .zip(b)
-                        .all(|(a, b)| identity(a).is_some() && identity(a) == identity(b))
+                        .all(|(a, b)| entry_key(a).is_some() && entry_key(a) == entry_key(b))
                 {
                     for (((old, new), a), b) in old.iter_mut().zip(new.iter()).zip(a).zip(b) {
                         if let (Some(a), Some(b)) = (a.as_table(), b.as_table()) {
@@ -1583,17 +1798,18 @@ pub(crate) fn patch_table(
                     continue;
                 }
                 // Structural edits retain the complete decorated table for
-                // each unchanged identity. Reuse positions from the generated
-                // sequence so serialized ordering follows the requested model.
-                if a.iter().all(|value| identity(value).is_some())
-                    && b.iter().all(|value| identity(value).is_some())
+                // each unchanged identity. All stand where the first one was,
+                // in the order of the requested model.
+                if a.iter().all(|value| entry_key(value).is_some())
+                    && b.iter().all(|value| entry_key(value).is_some())
                 {
                     let mut tables = toml_edit::ArrayOfTables::new();
                     for (index, new_table) in new.iter().enumerate() {
                         let desired = &b[index];
                         let mut entry = new_table.clone();
-                        if let Some(index) =
-                            a.iter().position(|old| identity(old) == identity(desired))
+                        if let Some(index) = a
+                            .iter()
+                            .position(|old| entry_key(old) == entry_key(desired))
                         {
                             if let Some(old_table) = old.get(index) {
                                 entry = old_table.clone();
@@ -1602,14 +1818,14 @@ pub(crate) fn patch_table(
                                 {
                                     patch_table(&mut entry, new_table, a, b);
                                 }
-                                if let Some(position) = new_table.position() {
-                                    entry.set_position(Some(position));
-                                }
                             }
                         }
                         tables.push(entry);
                     }
                     *old = tables;
+                    if let Some(position) = position {
+                        place(existing, position);
+                    }
                     continue;
                 }
             }
@@ -1628,8 +1844,11 @@ pub(crate) fn patch_table(
                 *new.decor_mut() = old.decor().clone();
             }
             *existing = updated;
+            if let Some(position) = position {
+                place(existing, position);
+            }
         } else {
-            target.insert(key, item.clone());
+            insert_last(target, key, item.clone());
         }
     }
 }
@@ -1671,6 +1890,14 @@ fn patch_lines(
 fn identity(value: &Value) -> Option<&str> {
     let table = value.as_table()?;
     table.get("id").or_else(|| table.get("root"))?.as_str()
+}
+
+/// What tells the entries of a list apart when their text is edited; event
+/// channels have numbers.
+fn entry_key(value: &Value) -> Option<&Value> {
+    let table = value.as_table()?;
+    let key = table.get("id").or_else(|| table.get("root"))?;
+    (key.is_str() || key.is_integer()).then_some(key)
 }
 
 pub(crate) fn publish_text(

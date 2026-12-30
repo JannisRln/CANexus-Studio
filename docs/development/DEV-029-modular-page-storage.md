@@ -8,7 +8,7 @@ Implementation PR: [#331](https://github.com/JannisRln/CANexus-Studio/pull/331).
 | REQ-GIT-002 | workspace::valid_page_name; page_storage order_keys; desktop project_pages | Required unique named page stems, sparse order and deterministic tie-breaker; explicit name, collision, rename and reorder tests. Whole-page duplication not implemented. |
 | REQ-GIT-003 | page_storage edit_file/patch_table | No-op bytes, scalar and existing widget field decoration; collection edits retain matching decorated tables. Mixed newline styles and arbitrary structural edits need additional evidence. |
 | REQ-GIT-005 | page_storage read/decode/validate; workspace validation | Bounded discovery, no links under page directory, folder name, places, global widget identities; additional limit/reparse tests needed. |
-| REQ-GIT-006 | page_storage merge_stores/merge_value; project_ui/main | Independent page and field merges, conflict refusal, draft protection, retry; ambiguous order edits refused. External clean refresh on explicit save/reload; continuous clean-object refresh and conflict UX remain open. |
+| REQ-GIT-006 | page_storage merge_stores/merge_value; project_ui/main | Independent page and field merges, conflict refusal, draft protection, retry; ambiguous order edits refused. [Changes from outside](#changes-from-outside-2026-12-29) are detected and named; the reload stays explicit (DEV-DEC-168). Values changed on both sides are [listed and decided one by one](#values-changed-on-both-sides-2026-12-29). |
 | REQ-GIT-007 | page_storage writer_lock/publish/save_with | Cooperating writer lock outside checkout, synced temporary file, no-clobber creation, prefix outcome and in-session retry. Injected failure and lock fixtures; process-interruption and filesystem durability qualification remain open. |
 | REQ-GIT-008 | canexus-project tests/page_storage.rs | Real Git independent branch additions and staged diff; broader distinct-page edit/merge fixtures and exact-head Windows/Linux test runs required. No runtime Git dependency. |
 | REQ-GIT-009 | project_navigation; workspace portable comparison | User-local active page and tab identity; remaining transient view/filter/zoom policy and native monitor evidence open. |
@@ -181,3 +181,33 @@ Tests: `widget_objects.rs`, `page_storage_tests.rs` (module `objects`), `trace_f
 - Two running programs on one checkout share the personal view; the last change of a page wins.
 
 A widget kind declares its settings in `project_pages/contracts.rs`. Two tests hold this in place: each field a widget reads has to be declared, and sample changes of every built-in widget are merged in pairs with Git. The number of conflicts has a limit, and no merged result may lose a change or fail to open.
+
+## Changes from outside (2026-12-29)
+
+REQ-GIT-006, REQ-GIT-014; DEV-DEC-168.
+
+`git pull`, a checkout or an editor can change project files while the project is open. CANexus looks at them every two seconds on a worker:
+
+| Files | Watch |
+|---|---|
+| `canexus.toml` | `ManifestWatch`, exact text |
+| Pages, widgets, their objects, shared objects (ECUs, triggers, computed signals, …) and DBC files that are new in the DBC folders | `ProjectFilesWatch`, exact text; read again only when the metadata of a file changed |
+| Listed DBC, ELF, script and other resource files | `ResourceWatch`, metadata |
+
+- The status bar shows "3 project files changed on disk". The tooltip names up to 12 files and says whether each is new, changed or deleted. If a file cannot be read, for example because of the conflict markers of a merge, the status bar says so and the tooltip gives the reason.
+- **Reload project** beside it reads all files again. The button is locked with the reason during a measurement, a recording or a replay, and while there are unsaved changes. Nothing is reloaded by itself, except firmware with "Auto-reload" as before.
+- With unsaved changes, **Save Project** keeps both sides when they set different things, and [asks](#values-changed-on-both-sides-2026-12-29) when they set the same thing differently. Pages that changed outside are then shown as well. Objects that changed outside stay in the notice until the reload.
+- A file that CANexus wrote itself, or that a tool wrote back with the same content, is no change.
+- The bytes of a page or object do not touch running XCP artifacts; only a changed `canexus.toml` blocks new ones, as before.
+
+## Values changed on both sides (2026-12-29)
+
+REQ-GIT-006, REQ-GIT-014; DEV-DEC-167.
+
+If the same value was changed here and in the files since the project was opened, **Save Project** writes nothing and opens "Changed here and on disk". The dialog lists every such value of all pages and objects in one go, with the file, the name of the value, the own value and the one on disk. For each one, the user keeps their own or takes the one on disk; "All mine" and "All from disk" set all at once. **Save** then saves everything together. **Cancel** keeps the changes unsaved.
+
+- **What is one decision:** one value in a page, widget or object file, also one setting in the configuration of a widget; the place of a widget as a whole; a list as a whole; the order of the pages. A page or widget that one side deleted and the other one changed is one decision for all its files, so that no widget without its page is left. The same goes for a page that both sides added with the same file name.
+- **A decision counts only for the values that were shown.** If the file changes once more before the save, the dialog asks again.
+- **In code:** `Resolver` in `conflicts.rs` of `canexus-project` collects the conflicts of a merge or applies the decisions. `WorkspaceSaveError::Conflicts` carries them; `WorkspaceEdit::resolve` and `ObjectEdit::resolve` take the decisions for the next save.
+- **`canexus.toml` is part of it.** Before, any changed value in it refused every save until a reload, which discarded the unsaved changes. Now a save writes the own changes of channels, DBC and script lists into the file and leaves the rest as it is on disk. CANexus goes on with the values it opened, and the notice "changed on disk" stays until **Reload project**. As before, addresses from an ELF file are not used for XCP until then. This is also the case after "On disk" was chosen for a channel setting, because a measurement must not change its channels by a save. Only other folders under `[discovery]` still refuse the save, because they mean other pages; reload then.
+- After a decision, files can still contradict each other, for example a widget that was moved here and changed on disk and is kept in both places. The save then names the reason and writes nothing.

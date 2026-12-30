@@ -77,6 +77,7 @@ mod spill_pages;
 mod spill_ui;
 mod symbol_favorites;
 mod system_diagnostics;
+mod timing_section;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_change;
@@ -111,6 +112,7 @@ mod trigger_panel;
 mod tx_service;
 mod uds_live;
 use canexus_plugin_uds::capture as uds_capture;
+mod value_scale;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
@@ -122,6 +124,7 @@ mod xcp_commands;
 mod xcp_fixture;
 mod xcp_names;
 mod xcp_symbols;
+mod xy_plot;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{
@@ -354,6 +357,8 @@ struct Trace {
     show_in_plot: Option<Observed<CanFrame>>,
     /// Frame whose message is to be shown in the Bus Statistics.
     show_in_statistics: Option<Observed<CanFrame>>,
+    /// A section to time, taken by the application.
+    time_section: Option<timing_section::Bounds>,
     /// Latest reply or error of this view's plugin context action.
     provider_reply: Option<String>,
     /// Provider and view of a submitted action whose reply is outstanding.
@@ -401,6 +406,7 @@ impl Default for Trace {
             add_to_widget: None,
             show_in_plot: None,
             show_in_statistics: None,
+            time_section: None,
             provider_reply: None,
             provider_pending: None,
             provider_values: Default::default(),
@@ -674,11 +680,13 @@ impl Trace {
         rows.retain(|row| filters.matches(row, ctx));
         if self.changed_only() {
             let unknown = self.controls.changed_unknown;
-            rows.retain(|row| match trace_change::row_change(ctx.dbc, row) {
-                trace_change::Change::Changed { .. } => true,
-                trace_change::Change::Unknown(_) => unknown,
-                trace_change::Change::Unchanged => false,
-            });
+            rows.retain(
+                |row| match trace_change::row_change(ctx.dbc, ctx.transfers, row) {
+                    trace_change::Change::Changed { .. } => true,
+                    trace_change::Change::Unknown(_) => unknown,
+                    trace_change::Change::Unchanged => false,
+                },
+            );
         }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -1268,7 +1276,7 @@ impl DockContent<Panel> for Panels<'_> {
                 } else if self.project_bindings.as_deref().is_some_and(|bindings| {
                     bindings
                         .iter()
-                        .any(|binding| binding.panel() == *panel && binding.is_inspector())
+                        .any(|binding| binding.panel() == *panel && binding.follows_trace())
                 }) {
                     self.show_inspector(ui, *panel);
                 } else if let Some(binding) =
@@ -1591,18 +1599,25 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
-    /// Render the same Inspector for standalone and portable widget instances.
+    /// Render the same Inspector for standalone and portable widget instances,
+    /// or a Frame Difference, which follows a Trace in the same way.
     fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
         canexus_studio::design_system::native_scope(ui, |ui| {
             ui.push_id(panel, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.inspector_body(ui, panel));
+                let bindings = self.project_bindings.as_deref().unwrap_or_default();
+                let mut bindings = bindings.iter();
+                if bindings.any(|binding| binding.panel() == panel && binding.is_difference()) {
+                    self.inspector_body(ui, panel, true);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.inspector_body(ui, panel, false));
+                }
             });
         });
     }
 
-    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel) {
+    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel, difference: bool) {
         use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
         use property_inspector::FramePin;
 
@@ -1616,12 +1631,18 @@ impl Panels<'_> {
             |bindings| {
                 bindings
                     .iter()
-                    .filter(|binding| binding.is_trace() || binding.database_view().is_some())
+                    .filter(|binding| {
+                        binding.is_trace() || (!difference && binding.database_view().is_some())
+                    })
                     .map(|binding| (binding.panel(), binding.title()))
                     .collect()
             },
         );
-        let followed = *self.inspector_source;
+        let mut followed = *self.inspector_source;
+        // The selection of a Database is no frame.
+        if difference && !choices.iter().any(|(source, _)| *source == followed) {
+            followed = choices.first().map_or(followed, |(source, _)| *source);
+        }
         let state = self.inspector_states.entry(panel).or_default();
         ds::chrome(ui, ds::ChromeKind::WidgetToolbar, |ui| {
             let selected = state.local_source.map_or("Follow selection", |source| {
@@ -1646,8 +1667,15 @@ impl Panels<'_> {
         });
         let source = state.source(followed);
         let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
-            ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
-            ds::empty_state(ui, "Choose an available Trace or Database on this page.");
+            ds::status(ui, StatusKind::Warning, "Source unavailable");
+            ds::empty_state(
+                ui,
+                if difference {
+                    "Choose an available Trace on this page."
+                } else {
+                    "Choose an available Trace or Database on this page."
+                },
+            );
             return;
         };
         if let Some(view) = self.project_bindings.as_deref().and_then(|bindings| {
@@ -1686,6 +1714,11 @@ impl Panels<'_> {
             timing: (!frozen).then_some(&self.bus_stats.timing),
             ..ViewContext::default()
         };
+        if difference {
+            let all = &mut state.show_unchanged;
+            inspector_diff::widget(ui, source, trace, snapshot, &view, all);
+            return;
+        }
         // Source frame of a multi-frame message chosen in the Inspector.
         let mut jump = None;
         if let Some(pin) = state.pin {
@@ -1793,7 +1826,7 @@ impl Panels<'_> {
                     .bookmarks
                     .borrow_mut()
                     .action_button(ui, source, &event, rel);
-                inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                inspector_diff::show(ui, &mut trace.diff_reference, &event, &view);
                 if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
                 {
                     self.signals.request_frame(&event);
@@ -2982,7 +3015,11 @@ impl Panels<'_> {
         trace.provider_rows.clear();
         // Copied once per frame (bounded) so the row menus may edit the choices.
         let choices = trace.controls.choices.clone();
+        // A floating bar would cover the last row and take its clicks.
+        let bar = ui.spacing().scroll;
+        ui.spacing_mut().scroll.floating_allocated_width = bar.bar_width;
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.spacing_mut().scroll = bar;
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
@@ -3219,7 +3256,7 @@ impl Panels<'_> {
             let highlight_ms = trace.controls.highlight_ms.filter(|_| mode == TraceMode::Fixed);
             if let Some(duration) = highlight_ms {
                 let live = trace.page_anchor == SequenceAnchor::Latest;
-                trace.change_marks.observe(dbc, &rows, live, now);
+                trace.change_marks.observe(dbc, view.transfers, &rows, live, now);
                 if let Some(remaining) = trace.change_marks.next_expiry(now, duration) {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
@@ -3614,9 +3651,9 @@ impl Panels<'_> {
                             } else {
                                 let bytes = if column == Column::Data {
                                     let (changes, due) = if mode == TraceMode::Fixed {
-                                        trace.shown_payloads.changes(row, now)
+                                        trace.shown_payloads.changes(dbc, view.transfers, row, now)
                                     } else {
-                                        (trace_style::previous_changes(row), None)
+                                        (trace_style::previous_changes(dbc, view.transfers, row), None)
                                     };
                                     if let Some(due) = due {
                                         ui.ctx().request_repaint_after(
@@ -3811,7 +3848,9 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Show in Graphics")
                                     .on_hover_text(
                                         "Move the cursor of a Graphics widget with a signal \
-                                         of this message to this frame, also on another page",
+                                         of this message to this frame, also on another page. \
+                                         Without one, move the cursor of another Graphics \
+                                         widget to the time of the frame.",
                                     )
                                     .clicked()
                                 {
@@ -3833,6 +3872,25 @@ for candidate in rows.iter().filter(|candidate| {
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
+                                if let Some((first, last)) = trace.tools.selection.span() {
+                                    if ui
+                                        .button("Timing of the selected section")
+                                        .on_hover_text(
+                                            "Show the timing of all messages from the first to \
+                                             the last selected frame in the Bus Statistics, \
+                                             also of frames that this view hides",
+                                        )
+                                        .clicked()
+                                    {
+                                        trace.time_section = Some(timing_section::Bounds {
+                                            first,
+                                            last,
+                                            epoch: snapshot.epoch,
+                                        });
+                                        *inspector_source = *panel;
+                                        ui.close();
+                                    }
+                                }
                                 if mode == TraceMode::Fixed
                                     && ui
                                         .button("Show source frame")
@@ -3850,7 +3908,8 @@ for candidate in rows.iter().filter(|candidate| {
                                     .button("Set as comparison reference")
                                     .on_hover_text(
                                         "Compare frames of this message with this exact \
-                                         frame in the vs Reference column and the Inspector",
+                                         frame in the vs Reference column, the Inspector and \
+                                         the widget Frame Difference",
                                     )
                                     .clicked()
                                 {
@@ -4073,7 +4132,27 @@ for candidate in rows.iter().filter(|candidate| {
                 trace.last_offset = offset;
             }
         });
+        ui.spacing_mut().scroll = bar;
     }
+}
+
+/// A row of the macro menu with its actions at the far end.
+fn macro_row<R>(
+    ui: &mut egui::Ui,
+    actions: impl FnOnce(&mut egui::Ui) -> R,
+    entry: impl FnOnce(&mut egui::Ui),
+) -> R {
+    ui.horizontal(|ui| {
+        let end = egui::Layout::right_to_left(egui::Align::Center);
+        ui.with_layout(end, |ui| {
+            let result = actions(ui);
+            let rest = egui::Layout::left_to_right(egui::Align::Center);
+            ui.with_layout(rest, entry);
+            result
+        })
+        .inner
+    })
+    .inner
 }
 
 /// The side editor must never displace the entire table in a small viewport.
@@ -4494,7 +4573,7 @@ fn column_filter_controls(
     }
     if mode == TraceMode::Chronological {
         ds::checkbox(ui, &mut controls.related, "Related frames").on_hover_text(
-            "Also list the other frames of a J1939 message or a diagnostic request with its answer when one of them matches, muted. Frames a Stop rule leaves out stay out.",
+            "Also list the other frames of a J1939 message, a diagnostic request, an XCP command or an SDO access with its answers when one of them matches, muted. Frames a Stop rule leaves out stay out.",
         );
     }
     ui.weak(if whole_history {
@@ -4625,10 +4704,10 @@ fn column_tooltip(column: Column) -> &'static str {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
         Column::Change => {
-            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. A J1939 message of several frames is compared at its last frame with the same message before it. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
         }
         Column::Reference => {
-            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
+            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". J1939 messages of several frames and diagnostic requests are compared as a whole, at their last frame. The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
         }
         Column::Plugin { .. } => {
             "Computed by the plugin of this view for the displayed frames. \"\u{2026}\" is not computed yet, a muted value belongs to an earlier frame of a Fixed row, \"\u{2014}\" does not apply. Not sortable or filterable.\n"
@@ -4637,14 +4716,11 @@ fn column_tooltip(column: Column) -> &'static str {
     }
 }
 
-/// Comparison of `event` with the view's pinned reference: the reference
-/// frame itself, another message (not comparable), or what changed.
+/// Comparison of `event` with the view's pinned reference.
 fn reference_cell(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> String {
     match view.reference {
         None => "\u{2014}".to_owned(),
-        Some(reference) if reference.id == event.id => "Reference".to_owned(),
-        Some(reference) if !same_identity(reference, event) => "Other message".to_owned(),
-        Some(reference) => trace_change::compare(view.dbc, Some(reference), event).text(),
+        Some(reference) => trace_change::reference_text(view.dbc, view.transfers, reference, event),
     }
 }
 
@@ -4694,7 +4770,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_timing::status(view.timing, event).to_owned(),
-        Column::Change => trace_change::row_change(view.dbc, row).text(),
+        Column::Change => trace_change::row_change(view.dbc, view.transfers, row).text(),
         Column::Reference => reference_cell(view, event),
         Column::Plugin { index, .. } => view
             .plugin
@@ -4815,7 +4891,7 @@ fn quiet_cell(column: Column, text: &str) -> bool {
         || match column {
             Column::Plugin { .. } => text == trace_values::PENDING,
             Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
-            Column::Reference => text == "Unchanged" || text == "Other message",
+            Column::Reference => text == "Unchanged" || text == trace_change::OTHER_MESSAGE,
             _ => false,
         }
 }
@@ -5359,6 +5435,7 @@ struct App {
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
     running_macro: Option<macros::Running>,
+    project_macros: macros::shared::Shared,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
     generators: generator_panel::GeneratorHost,
@@ -5653,8 +5730,15 @@ enum CommandId {
     OpenRecording,
     /// Open the recording completed last in this session.
     OpenLastRecording,
+    /// Show the page after the shown one in the main window.
+    NextPage,
+    PreviousPage,
+    /// Show a page of the main window by its place, from 1.
+    Page(u8),
     /// Run a macro of the user, by its place in the settings.
     Macro(u8),
+    /// Run a macro of the open project, by its place in the menu.
+    ProjectMacro(u8),
     /// End the running macro. What its steps started goes on.
     StopMacro,
 }
@@ -5765,6 +5849,72 @@ const COMMANDS: &[Command] = &[
         name: "recording.open",
         label: "Open recording",
         keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
+    },
+    Command {
+        id: CommandId::NextPage,
+        name: "page.next",
+        label: "Next page",
+        keywords: "switch show tab forward",
+    },
+    Command {
+        id: CommandId::PreviousPage,
+        name: "page.previous",
+        label: "Previous page",
+        keywords: "switch show tab back",
+    },
+    Command {
+        id: CommandId::Page(1),
+        name: "page.1",
+        label: "Page 1",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(2),
+        name: "page.2",
+        label: "Page 2",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(3),
+        name: "page.3",
+        label: "Page 3",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(4),
+        name: "page.4",
+        label: "Page 4",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(5),
+        name: "page.5",
+        label: "Page 5",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(6),
+        name: "page.6",
+        label: "Page 6",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(7),
+        name: "page.7",
+        label: "Page 7",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(8),
+        name: "page.8",
+        label: "Page 8",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(9),
+        name: "page.9",
+        label: "Page 9",
+        keywords: "switch show tab go to",
     },
     Command {
         id: CommandId::StopMacro,
@@ -6193,6 +6343,7 @@ impl App {
             generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             trace_presets: trace_presets::TracePresets::default(),
+            project_macros: macros::shared::Shared::default(),
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
                 columns: trace_columns,
@@ -6304,11 +6455,49 @@ impl App {
     }
 
     fn macro_menu(&mut self, ui: &mut egui::Ui) {
+        // The actions stand at the far end of each row.
+        ui.set_max_width(300.0);
         let keymap = keymap::current(ui.ctx());
-        for (id, item) in (0..).map(CommandId::Macro).zip(keymap.macros()) {
-            self.menu_command(ui, id, &item.name);
+        let shared = self.project_macros.macros().to_vec();
+        if !shared.is_empty() {
+            ui.weak("In the project");
         }
-        if !keymap.macros().is_empty() {
+        for (id, (file, item)) in (0..).map(CommandId::ProjectMacro).zip(&shared) {
+            ui.push_id(file, |ui| self.project_macro(ui, id, file, item));
+        }
+        if !shared.is_empty() && !keymap.macros().is_empty() {
+            ui.separator();
+            ui.weak("On this computer");
+        }
+        let project = self.project.open_project().is_some();
+        for (index, (id, item)) in (0..).map(CommandId::Macro).zip(keymap.macros()).enumerate() {
+            ui.push_id(index, |ui| {
+                if !project {
+                    self.menu_command(ui, id, &item.name);
+                    return;
+                }
+                let name = &item.name;
+                let label = if self.project_macros.contains(name) {
+                    format!("Replace macro {name} in the project")
+                } else {
+                    format!("Share macro {name} with the project")
+                };
+                let hint = format!("{label}. Its file is written when you save the project.");
+                let share = |ui: &mut egui::Ui| {
+                    toolbar_icon(ui, ToolbarIcon::Export, &label, &hint, None, true).clicked()
+                };
+                if macro_row(ui, share, |ui| self.menu_command(ui, id, name)) {
+                    self.project_macros.share(item);
+                    self.layout_message = Some(format!(
+                        "Macro '{name}' is in the project. Save the project to write it."
+                    ));
+                }
+            });
+        }
+        if let Some(error) = self.project_macros.error() {
+            ds::status(ui, StatusKind::Error, &format!("Not shared: {error}"));
+        }
+        if !shared.is_empty() || !keymap.macros().is_empty() {
             ui.separator();
             self.menu_command(ui, CommandId::StopMacro, "Stop macro");
         }
@@ -6318,6 +6507,43 @@ impl App {
             .clicked()
         {
             self.shell_preferences.open_macros();
+        }
+    }
+
+    /// A macro of the project in the menu, with its steps in the tooltip.
+    fn project_macro(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: CommandId,
+        file: &str,
+        item: &Result<macros::Macro, String>,
+    ) {
+        let name = item.as_ref().map_or(file, |item| &item.name);
+        let (mut delete, mut copy) = (false, false);
+        let actions = |ui: &mut egui::Ui| {
+            let label = format!("Delete macro {name} from the project");
+            let hint = format!("{label}. Its file is deleted when you save the project.");
+            delete = toolbar_icon(ui, ToolbarIcon::Delete, &label, &hint, None, true).clicked();
+            let label = format!("Copy macro {name} to this computer");
+            let hint = format!("{label}, to change it or give it a key.");
+            copy = toolbar_icon(ui, ToolbarIcon::Copy, &label, &hint, None, item.is_ok()).clicked();
+        };
+        macro_row(ui, actions, |ui| match item {
+            Ok(item) => {
+                let row = ui.scope(|ui| self.menu_command(ui, id, name)).response;
+                row.on_hover_text(macros::steps_text(item));
+            }
+            Err(error) => {
+                ui.add_enabled(false, icon_button(ToolbarIcon::Bolt, name))
+                    .on_disabled_hover_text(format!("{name} cannot be used: {error}"));
+            }
+        });
+        if delete {
+            self.project_macros.delete(file.to_owned());
+        }
+        if let Some(item) = item.as_ref().ok().filter(|_| copy) {
+            self.shell_preferences.copy_macro(item);
+            ui.close();
         }
     }
 
@@ -6568,11 +6794,7 @@ impl App {
         self.write_console.console.push(severity, "Macro", text);
     }
 
-    fn start_macro(&mut self, index: u8) {
-        let macros = &self.shell_preferences.commands().macros;
-        let Some(item) = macros.get(usize::from(index)) else {
-            return;
-        };
+    fn start_macro(&mut self, item: &macros::Macro) {
         let name = item.name.clone();
         match macros::Running::start(item, Instant::now()) {
             Ok(running) => {
@@ -6613,6 +6835,10 @@ impl App {
             CommandId::StopCapture | CommandId::StopAllTransmit => !measuring,
             CommandId::StartRecording => recording,
             CommandId::StopRecording => !recording,
+            CommandId::Page(number) => {
+                let pages = self.project_pages.as_ref();
+                pages.is_some_and(|pages| pages.shown_page_number() == Some(number))
+            }
             _ => false,
         }
     }
@@ -7363,6 +7589,7 @@ impl App {
         project_pages::limits::apply(&mut self.project);
         project_pages::parameter_sets::apply(&mut self.project);
         project_pages::measurement_lists::dialogs(ctx);
+        self.project.conflict_dialog(ctx);
         project_pages::measurement_lists::apply(&mut self.project);
         self.ecu_measure.update(
             ctx,
@@ -7401,6 +7628,7 @@ impl App {
         // Without room for everything, details that Bus Statistics and the
         // tooltips have as well give way, so that the project stays readable.
         let narrow = self.project_first && ui.available_width() < STATUS_FULL_WIDTH;
+        let project_dirty = self.project.changed_on_disk() && self.project_workspace_dirty();
         // Measurement counters must not wrap and move every docked panel.
         stable_status_strip(ui, "measurement-status", |ui| {
             if self.project_first {
@@ -7597,8 +7825,24 @@ impl App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            self.project
-                .status(ui, self.signals.project_dbc_count(), narrow);
+            let locked = if self.project_locked() {
+                Some("Stop measurement and recording, and close replay, before reloading.")
+            } else if project_dirty {
+                Some(
+                    "Save or discard your changes before reloading. Saving keeps both when the \
+                     changed files and your changes set different things.",
+                )
+            } else if self.project.workspace_busy() || self.project.navigation_busy() {
+                Some("Wait for the current project operation.")
+            } else {
+                None
+            };
+            if self
+                .project
+                .status(ui, self.signals.project_dbc_count(), narrow, locked)
+            {
+                self.project.request_reload();
+            }
             self.spill.status(ui, self.recording.directory());
             if self.project_first {
                 if let Some(message) = &self.layout_message {
@@ -8668,10 +8912,7 @@ impl App {
                 );
             }
             SetupSection::Project => {
-                let locked = self.capture.is_some()
-                    && (self.project_first || self.source_choice == SourceChoice::Vector)
-                    || self.project_first
-                        && (self.recording.is_active() || self.recording.is_offline_open());
+                let locked = self.project_locked();
                 if locked {
                     ds::notification(ui, StatusKind::Info, "Project is locked", |ui| {
                         ui.label(
@@ -8719,6 +8960,14 @@ impl App {
                     .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
             }
         }
+    }
+
+    /// Whether opening, reloading or closing a project must wait for the
+    /// measurement, recording or replay.
+    fn project_locked(&self) -> bool {
+        self.capture.is_some() && (self.project_first || self.source_choice == SourceChoice::Vector)
+            || self.project_first
+                && (self.recording.is_active() || self.recording.is_offline_open())
     }
 
     /// Whether channel edits must wait for the measurement, recording or replay.
@@ -9110,6 +9359,18 @@ impl App {
         {
             return Some("Create a project page first.");
         }
+        if matches!(
+            id,
+            CommandId::NextPage | CommandId::PreviousPage | CommandId::Page(_)
+        ) {
+            let Some(pages) = &self.project_pages else {
+                return Some("Open a project first.");
+            };
+            if self.project.workspace_busy() {
+                return Some("Wait for the project operation to finish.");
+            }
+            return pages.page_for(id).err();
+        }
         if self.project.open_project().is_some() {
             match id {
                 CommandId::ShowBusStatistics | CommandId::ShowAccessAudit => {
@@ -9192,7 +9453,9 @@ impl App {
         if id == CommandId::DiscardMeasurement {
             return self.discard_unavailable();
         }
-        if matches!(id, CommandId::Macro(_)) && self.running_macro.is_some() {
+        if matches!(id, CommandId::Macro(_) | CommandId::ProjectMacro(_))
+            && self.running_macro.is_some()
+        {
             return Some("Another macro is running.");
         }
         if id == CommandId::StopMacro && self.running_macro.is_none() {
@@ -9530,7 +9793,24 @@ impl App {
                     capture.stop();
                 }
             }
-            CommandId::Macro(index) => self.start_macro(index),
+            CommandId::NextPage | CommandId::PreviousPage | CommandId::Page(_) => {
+                let pages = self.project_pages.as_ref();
+                if let Some(Ok(page)) = pages.map(|pages| pages.page_for(id)) {
+                    let page = page.to_owned();
+                    self.apply_page_command(canexus_project::WorkspaceCommand::SelectPage { page });
+                }
+            }
+            CommandId::Macro(index) => {
+                let macros = &self.shell_preferences.commands().macros;
+                if let Some(item) = macros.get(usize::from(index)).cloned() {
+                    self.start_macro(&item);
+                }
+            }
+            CommandId::ProjectMacro(index) => {
+                if let Some(item) = self.project_macros.get(index).cloned() {
+                    self.start_macro(&item);
+                }
+            }
             // Ended above, like for every stop command.
             CommandId::StopMacro => {}
             CommandId::DiscardMeasurement => self.discard_open = true,
@@ -9836,8 +10116,18 @@ impl App {
         let project_open = self.project.open_project().is_some();
         let mut entries =
             command_palette::command_entries(project_open, |id| self.command_availability(id));
+        // The pages of the project are listed by their names.
+        entries.retain(|entry| {
+            let numbered =
+                |action: &_| matches!(action, command_palette::Action::Command(CommandId::Page(_)));
+            !numbered(&entry.action)
+        });
         let macros = &self.shell_preferences.commands().macros;
         entries.extend(command_palette::macro_entries(macros, |id| {
+            self.command_availability(id)
+        }));
+        let macros = self.project_macros.macros();
+        entries.extend(command_palette::project_macro_entries(macros, |id| {
             self.command_availability(id)
         }));
         if let Some(pages) = self.project_pages.as_ref().filter(|_| project_open) {
@@ -10180,21 +10470,30 @@ impl App {
     /// Shows a frame of a Trace in a plot with one of its signals. A plot
     /// behind another tab or on another page is brought into view.
     fn show_frame_in_plot(&mut self, event: &Observed<CanFrame>) {
-        let shown = self.signals.plot_for_frame(event);
+        let mut shown = self.signals.plot_for_frame(event);
+        let elsewhere = self.project_pages.as_ref().filter(|_| shown.is_none());
+        let other = elsewhere.and_then(|pages| {
+            pages.plot_with(|binding| self.signals.binding_shows(binding, event))
+        });
+        // Without a signal of the message, any plot can show the time.
+        let by_time = shown.is_none() && other.is_none();
+        if by_time {
+            shown = self.signals.plot_for_time();
+        }
         let widget = self.project_pages.as_ref().and_then(|pages| {
             match shown {
                 // Also a plot in a window of its own.
                 Some(panel) if !self.layout.contains(&panel) => None,
                 Some(panel) if trace_panel_visible(&self.layout, panel) => None,
                 Some(panel) => pages.widget_of(panel).map(str::to_owned),
-                None => pages.plot_with(|binding| self.signals.binding_shows(binding, event)),
+                None => other.or_else(|| pages.plot_with(|_| true)),
             }
         });
         let panel = match widget {
             Some(widget) => self.reveal_widget(&widget),
             None => shown,
         };
-        self.signals.focus_frame_in(panel, event);
+        self.signals.focus_frame_in(panel, event, by_time);
         if let Some(notice) = self.signals.frame_notice(event.id) {
             if let Some(trace) = self.selected_trace_mut() {
                 trace.tools.notify(notice.to_owned());
@@ -10211,11 +10510,38 @@ impl App {
             .find_map(|trace| trace.show_in_statistics.take())
     }
 
+    /// The section a Trace wants to be timed.
+    fn take_section_request(&mut self) -> Option<timing_section::Bounds> {
+        let extra = self.extra_traces.values_mut();
+        [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(extra.map(extra_trace::ExtraTrace::trace_mut))
+            .find_map(|trace| trace.time_section.take())
+    }
+
+    /// Times a section of the Trace in the Bus Statistics.
+    fn time_section(
+        &mut self,
+        bounds: timing_section::Bounds,
+        snapshot: &Snapshot,
+        ctx: &egui::Context,
+    ) {
+        let dbc = self.signals.dbc_library().slots();
+        self.timing_view.time(bounds, snapshot, dbc, ctx);
+        self.show_statistics();
+    }
+
     /// Brings the Bus Statistics into view with the message of `event`; adds
     /// the widget if the project has none.
     fn show_frame_in_statistics(&mut self, event: &Observed<CanFrame>) {
         let stats = self.replay_stats.as_ref().unwrap_or(&self.bus_stats);
         self.timing_view.focus(&stats.timing, event);
+        self.show_statistics();
+    }
+
+    /// Brings the Bus Statistics into view, also on another page; adds the
+    /// widget if the project has none.
+    fn show_statistics(&mut self) {
         let elsewhere = self
             .project_pages
             .as_ref()
@@ -10750,7 +11076,18 @@ impl eframe::App for App {
         if let Some(disabled) = self.project.take_dbc_overrides() {
             self.signals.set_project_dbc_overrides(disabled);
         }
-        self.trace_presets.follow(self.project.open_project());
+        self.trace_presets
+            .follow(self.project.open_project(), self.project.trace_presets());
+        for (id, table) in self.trace_presets.take_shared_changes() {
+            let result = self.project.stage_trace_preset(&id, table);
+            self.trace_presets.shared_accepted(result);
+        }
+        self.project_macros
+            .follow(self.project.open_project(), self.project.macros());
+        for (id, table) in self.project_macros.take_changes() {
+            let result = self.project.stage_macro(&id, table);
+            self.project_macros.accepted(result);
+        }
         self.project.follow_symbol_favorites();
         self.canopen.follow_favorites(self.project.open_project());
         self.signals.poll();
@@ -10847,7 +11184,7 @@ impl eframe::App for App {
                 && (visible(*panel)
                     || pages.is_some_and(|pages| {
                         pages.bindings.iter().any(|binding| {
-                            binding.is_inspector()
+                            binding.follows_trace()
                                 && visible(binding.panel())
                                 && self
                                     .inspector_states
@@ -11566,6 +11903,12 @@ impl eframe::App for App {
         }
         if let Some(event) = self.take_statistics_request() {
             self.show_frame_in_statistics(&event);
+            ui.ctx().request_repaint();
+        }
+        let dbc = self.signals.dbc_library().slots();
+        self.timing_view.follow(&snapshot, dbc, ui.ctx());
+        if let Some(bounds) = self.take_section_request() {
+            self.time_section(bounds, &snapshot, ui.ctx());
             ui.ctx().request_repaint();
         }
         if let Some(event) = self.signals.take_frame_request() {
@@ -12612,7 +12955,10 @@ mod tests {
         assert_eq!(app.layout.panels().len(), widgets);
 
         let page = best(&app, "page xcp");
-        assert_eq!(page, Entry::OpenPage("xcp".into()));
+        let pages = app.project_pages.as_ref().unwrap().model().pages();
+        let place = pages.iter().position(|page| page.id == "xcp").unwrap() + 1;
+        let shows_xcp = Entry::Command(CommandId::Page(place as u8));
+        assert_eq!(page, shows_xcp);
         app.run_palette_action(page);
         assert_eq!(
             app.project_pages.as_ref().unwrap().model().active_page(),
@@ -12622,8 +12968,46 @@ mod tests {
         assert!(!app
             .palette_entries()
             .iter()
-            .any(|entry| entry.action == Entry::OpenPage("xcp".into())));
+            .any(|entry| entry.action == shows_xcp));
         assert!(app.capture.is_none());
+    }
+
+    #[test]
+    fn pages_are_shown_by_place_and_by_direction() {
+        let event = captured_fixture().rows[0];
+        let (mut app, _directory) = app_with_plot(&event);
+        let ids: Vec<_> = {
+            let pages = app.project_pages.as_ref().unwrap().model().pages();
+            pages.iter().map(|page| page.id.clone()).collect()
+        };
+        app.execute_command(CommandId::Page(1));
+        assert_eq!(active_page(&app), ids[0]);
+        let shown = Some("This page is already shown.");
+        assert_eq!(app.command_availability(CommandId::Page(1)), shown);
+        for id in ids.iter().skip(1).chain([&ids[0]]) {
+            app.execute_command(CommandId::NextPage);
+            assert_eq!(active_page(&app), id);
+        }
+        app.execute_command(CommandId::PreviousPage);
+        assert_eq!(active_page(&app), ids.last().unwrap());
+        let missing = CommandId::Page(9);
+        assert!(ids.len() < 9 && app.command_availability(missing).is_some());
+
+        // In a macro the shown page is not an error, and a missing one is.
+        app.shell_preferences.commands_mut().macros = vec![macros::Macro {
+            name: "Pages".into(),
+            keys: None,
+            steps: ["page.1", "page.1", "page.next", "page.9"]
+                .map(|name| macros::Step::Run(name.into()))
+                .to_vec(),
+        }];
+        app.execute_command(CommandId::Macro(0));
+        let ctx = egui::Context::default();
+        for page in [&ids[0], &ids[0], &ids[1], &ids[1]] {
+            app.advance_macro(&ctx);
+            assert_eq!(active_page(&app), page);
+        }
+        assert_eq!(app.running_macro.as_ref().unwrap().progress(), (4, 4));
     }
 
     #[test]
@@ -13344,6 +13728,56 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_of_the_project_runs_with_the_same_checks_and_can_be_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("canexus.toml");
+        std::fs::write(&manifest, "schema_version = 1\n[project]\nname = 'Bench'\n").unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let mut app = app_with_macro(&["measurement.start"]);
+        let files = [
+            ("a", "schema_version = 1\nid = 'a'\nname = 'Discard'\nsteps = [{ run = 'measurement.discard' }]"),
+            ("b", "schema_version = 1\nid = 'b'\nname = 'Run'\nsteps = [{ wait_ms = 60000 }]"),
+            ("c", "schema_version = 1\nid = 'c'\nname = 'Unreadable'"),
+        ];
+        app.project_macros.follow(Some(&project), files.into_iter());
+        let palette = |app: &App| -> Vec<_> {
+            let entries = app.palette_entries();
+            let macros = entries
+                .iter()
+                .filter(|entry| entry.category == command_palette::Category::Macros);
+            macros.map(|entry| entry.label.clone()).collect()
+        };
+        assert_eq!(
+            palette(&app),
+            ["Stop macro", "Run", "Discard (project)", "Run (project)"]
+        );
+
+        app.execute_command(CommandId::ProjectMacro(1));
+        assert!(app.running_macro.is_none());
+        let refused = "Discard: No command measurement.discard for macros in this version";
+        assert_eq!(app.layout_message.as_deref(), Some(refused));
+        app.execute_command(CommandId::ProjectMacro(0));
+        assert!(app.running_macro.is_none());
+        app.execute_command(CommandId::ProjectMacro(2));
+        assert!(app.running_macro.is_some());
+        for id in [CommandId::Macro(0), CommandId::ProjectMacro(2)] {
+            assert_eq!(
+                app.command_availability(id),
+                Some("Another macro is running.")
+            );
+        }
+        app.execute_command(CommandId::StopMacro);
+
+        // The own macro of the same name stays as it is.
+        let mut own = app.shell_preferences.commands().macros.clone();
+        let item = app.project_macros.get(2).unwrap();
+        macros::editor::Editor::default().add_copy(&mut own, item);
+        assert_eq!(own[1].name, "Run 2");
+        assert_eq!((&own[1].steps, own[1].keys), (&item.steps, None));
+        assert_eq!(macros::validate(&own), Ok(()));
+    }
+
+    #[test]
     fn a_stop_by_the_user_also_ends_the_macro() {
         for stop in [CommandId::StopCapture, CommandId::StopMacro] {
             let mut app = app_with_macro(&["measurement.start", "60000", "measurement.start"]);
@@ -13832,6 +14266,24 @@ mod tests {
         app.show_frame_in_statistics(&request);
         assert!(app.layout.contains(&Panel::BusStatistics));
         assert!(app.timing_view.notice.is_some());
+
+        // A section of the Trace belongs to its measurement.
+        let ctx = egui::Context::default();
+        let bounds = timing_section::Bounds {
+            first: event.id.sequence,
+            last: event.id.sequence + 1,
+            epoch: snapshot.epoch,
+        };
+        let trace = app.extra_traces.get_mut(&first).unwrap();
+        trace.trace_mut().time_section = Some(bounds);
+        let request = app.take_section_request().unwrap();
+        assert!(app.take_section_request().is_none());
+        app.time_section(request, &snapshot, &ctx);
+        app.timing_view.follow(&snapshot, &[], &ctx);
+        assert!(app.timing_view.notice.is_none());
+        snapshot.epoch += 1;
+        app.timing_view.follow(&snapshot, &[], &ctx);
+        assert!(app.timing_view.notice.is_some());
     }
 
     #[test]
@@ -13849,11 +14301,13 @@ mod tests {
         app.show_frame_in_plot(&request);
         assert_eq!(active_page(&app), "measurement");
         assert_eq!(app.signals.frame_notice(event.id), None);
-        // Nothing shows the other message: the page stays and says so.
+        // Nothing shows the other message: the same plot shows its time.
+        app.apply_page_command(canexus_project::WorkspaceCommand::SelectPage {
+            page: "analysis".into(),
+        });
         app.show_frame_in_plot(&other);
         assert_eq!(active_page(&app), "measurement");
-        assert!(app.signals.frame_notice(other.id).is_some());
-        assert_eq!(app.signals.frame_notice(event.id), None);
+        assert_eq!(app.signals.frame_notice(other.id), None);
     }
 
     #[test]
@@ -15061,6 +15515,19 @@ mod tests {
         trace: &mut Trace,
         snapshot: &Snapshot,
         frozen: bool,
+        events: Vec<egui::Event>,
+        wheel: f32,
+    ) -> (Option<Panel>, Vec<(String, egui::Rect)>) {
+        trace_frame_in(1200.0, context, trace, snapshot, frozen, events, wheel)
+    }
+
+    /// [`trace_frame`] in a window of this width.
+    fn trace_frame_in(
+        width: f32,
+        context: &egui::Context,
+        trace: &mut Trace,
+        snapshot: &Snapshot,
+        frozen: bool,
         mut events: Vec<egui::Event>,
         wheel: f32,
     ) -> (Option<Panel>, Vec<(String, egui::Rect)>) {
@@ -15077,7 +15544,7 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1200.0, 400.0),
+                egui::vec2(width, 400.0),
             )),
             events,
             ..Default::default()
@@ -15112,6 +15579,43 @@ mod tests {
 
     fn follows(trace: &Trace) -> bool {
         trace.controls.get(TraceMode::Chronological).follow
+    }
+
+    #[test]
+    fn the_horizontal_bar_leaves_the_last_row_clickable() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        // A few rows and more than fit into the panel.
+        for newest in [2, 99] {
+            let mut trace = Trace::default();
+            let page = live_page(0, newest, newest, SequenceAnchor::Latest);
+            let mut frame = |events| {
+                let shown =
+                    trace_frame_in(420.0, &context, &mut trace, &page, false, events, 0.0).1;
+                (trace.selected.map(|event| event.id.sequence), shown)
+            };
+            for _ in 0..4 {
+                frame(Vec::new());
+            }
+            let row = frame(Vec::new())
+                .1
+                .into_iter()
+                .map(|(_, rect)| rect)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .unwrap();
+            // The lower edge of the last row, where the bar was.
+            let at = egui::pos2(150.0, row.bottom() - 2.0);
+            frame(vec![egui::Event::PointerMoved(at)]);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![click(true)]);
+            frame(vec![click(false)]);
+            assert_eq!(frame(Vec::new()).0, Some(newest));
+        }
     }
 
     #[test]
@@ -15674,11 +16178,11 @@ mod tests {
         snapshot.query[0] = Some(stats(false));
         let rows = trace.rows(&snapshot).unwrap();
         assert_eq!(rows[0].previous, Some(&older));
-        assert!(trace_change::row_change(&[], &rows[0]).is_changed());
+        assert!(trace_change::row_change(&[], None, &rows[0]).is_changed());
         snapshot.query[0] = Some(stats(true));
         let rows = trace.rows(&snapshot).unwrap();
         assert!(matches!(
-            trace_change::row_change(&[], &rows[0]),
+            trace_change::row_change(&[], None, &rows[0]),
             trace_change::Change::Unknown(_)
         ));
     }
@@ -15727,7 +16231,7 @@ mod tests {
         assert!(with_unknown.len() > 1);
         assert!(with_unknown.iter().all(|row| {
             !matches!(
-                trace_change::row_change(&dbc, row),
+                trace_change::row_change(&dbc, None, row),
                 trace_change::Change::Unchanged
             )
         }));
