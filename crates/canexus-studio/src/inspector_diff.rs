@@ -2,21 +2,28 @@
 //! section of the Inspector and the widget Frame Difference (REQ-TRACE-055).
 
 use canexus_core::{can::CanFrame, event::Observed};
+use canexus_plugin_uds::{observer::duration, Exchange};
 use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
 use eframe::egui;
 
 use crate::{
     capture::Snapshot,
     dbc_library::DbcSlot,
+    j1939_frames::group_text,
+    j1939_transport::{shown_transfer, Transfer},
     plot::format_value,
     toolbar_icons::{icon_button, ToolbarIcon},
     trace_format::{format_seconds, ViewContext},
     trace_projection::same_identity,
-    trace_signals::{decode_frame, FrameSignals, SignalEntry, MAX_INSPECTOR_SIGNALS},
+    trace_signals::{
+        decode_frame, decode_transfer, FrameSignals, SignalEntry, MAX_INSPECTOR_SIGNALS,
+    },
     Panel, Trace,
 };
 
 const NONE: &str = "—";
+/// Most rows of bytes shown at once; a message can have 1785 bytes.
+const MAX_BYTE_ROWS: usize = 64;
 
 /// A changed byte, including additions or removals when the payload length changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,7 +81,7 @@ fn signal_rows(before: &[SignalEntry], after: &[SignalEntry]) -> Vec<SignalRow> 
     for entry in after.iter().chain(gone) {
         let both = [find(before, &entry.name), find(after, &entry.name)];
         let text = |entry: &Option<SignalEntry>| match entry {
-            None => Err("Not in this frame".to_owned()),
+            None => Err("Not in this message".to_owned()),
             Some(entry) => match &entry.outcome {
                 Err(error) => Err(error.clone()),
                 Ok(value) => Ok(match &value.label {
@@ -211,6 +218,18 @@ fn comparison(
     changes_only: bool,
 ) {
     frames(ui, before, after, view);
+    let transfers = [before, after].map(|event| shown_transfer(view.dbc, view.transfers, event));
+    if let [Some(old), Some(new)] = &transfers {
+        if let (Some(from), Some(to)) = (old.payload(), new.payload()) {
+            messages(ui, (old, from), (new, to), view.dbc, changes_only);
+            return;
+        }
+    }
+    let exchanges = [before, after].map(|event| view.transfers?.uds.exchange(event));
+    if let [Some(old), Some(new)] = &exchanges {
+        exchange(ui, old, new, changes_only);
+        return;
+    }
     if !same_identity(before, after) {
         ds::status(
             ui,
@@ -219,8 +238,132 @@ fn comparison(
         );
         return;
     }
-    bytes(ui, before.value.data(), after.value.data(), changes_only);
-    signals(ui, before, after, view.dbc, changes_only);
+    if transfers.iter().any(Option::is_some) || exchanges.iter().any(Option::is_some) {
+        ui.add(
+            egui::Label::new(
+                "Only the frames are compared: one of them is not in a complete message.",
+            )
+            .wrap(),
+        );
+    }
+    bytes(
+        ui,
+        "Payload",
+        before.value.data(),
+        after.value.data(),
+        changes_only,
+    );
+    let decoded = [before, after].map(|event| decode_frame(view.dbc, event, MAX_INSPECTOR_SIGNALS));
+    signals(ui, &decoded, changes_only);
+}
+
+/// Compares the J1939 messages of several frames that both frames belong to,
+/// no matter which of their frames is selected.
+fn messages(
+    ui: &mut egui::Ui,
+    (old, before): (&Transfer, &[u8]),
+    (new, after): (&Transfer, &[u8]),
+    dbc: &[DbcSlot],
+    changes_only: bool,
+) {
+    let title = |transfer: &Transfer| {
+        let sender = transfer.sender();
+        let group = group_text(dbc, transfer.channel(), transfer.pgn(), sender);
+        format!("{group} from 0x{sender:02X}")
+    };
+    if !old.same_message(new) {
+        let text = format!("The reference belongs to another message: {}.", title(old));
+        ds::status(ui, StatusKind::Neutral, &text);
+        return;
+    }
+    ui.add(egui::Label::new(format!("Whole message: {}", title(new))).wrap());
+    if std::ptr::eq(old, new) {
+        ui.label("Both frames belong to the same message.");
+        return;
+    }
+    if before.len() != after.len() {
+        ui.label(format!(
+            "Length: {} and {} bytes",
+            before.len(),
+            after.len()
+        ));
+    }
+    bytes(ui, "Payload", before, after, changes_only);
+    let decoded = [(old, before), (new, after)]
+        .map(|(transfer, data)| decode_transfer(dbc, transfer, data, MAX_INSPECTOR_SIGNALS));
+    signals(ui, &decoded, changes_only);
+}
+
+/// Compares the diagnostic requests and answers that both frames belong to, no
+/// matter which of their frames is selected.
+fn exchange(ui: &mut egui::Ui, old: &Exchange, new: &Exchange, changes_only: bool) {
+    if old.route != new.route {
+        ds::status(
+            ui,
+            StatusKind::Neutral,
+            "The reference belongs to a diagnostic request to another ECU.",
+        );
+        return;
+    }
+    let mut title = format!("Whole request and answer: 0x{:X}", new.route.request.raw());
+    if !new.route.is_functional() {
+        title.push_str(&format!(" → 0x{:X}", new.route.response.raw()));
+    }
+    ui.add(egui::Label::new(title).wrap());
+    if std::ptr::eq(old, new) {
+        ui.label("Both frames belong to the same request.");
+        return;
+    }
+    let answer = |exchange: &Exchange| {
+        let label = exchange.result.map(|label| label.to_string());
+        label.unwrap_or_else(|| "No answer".to_owned())
+    };
+    // These names are too long to stand side by side.
+    let names = [
+        ("Request", old.request.to_string(), new.request.to_string()),
+        ("Answer", answer(old), answer(new)),
+    ];
+    for (name, before, after) in names {
+        let mut line = |text| ui.add(egui::Label::new(text).wrap());
+        if before == after {
+            line(format!("{name}: {after}"));
+        } else {
+            line(format!("{name} in the reference: {before}"));
+            line(format!("{name} in the selection: {after}"));
+        }
+    }
+    let sides = [old, new].map(|exchange| {
+        [
+            exchange.value.clone().unwrap_or_else(|| NONE.to_owned()),
+            exchange.pending.to_string(),
+            duration(exchange.elapsed_ns),
+        ]
+    });
+    let changed = |index: usize| sides[0][index] != sides[1][index];
+    let rows = || (0..sides[0].len()).filter(|index| !changes_only || changed(*index));
+    if rows().next().is_some() {
+        ds::table(ui, "difference-exchange", true, |ui| {
+            for title in ["", "Reference", "Selected"] {
+                ds::table_header(ui, title);
+            }
+            ui.end_row();
+            for index in rows() {
+                ui.label(["Value", "Response pending", "Total time"][index]);
+                for side in &sides {
+                    ui.label(emphasized(ui, &side[index], changed(index)));
+                }
+                ui.end_row();
+            }
+        });
+    }
+    let (Some(old), Some(new)) = (&old.messages, &new.messages) else {
+        ui.label("The data of this service is not kept.");
+        return;
+    };
+    bytes(ui, "Request", &old.request, &new.request, changes_only);
+    if let (Some(old), Some(new)) = (&old.response, &new.response) {
+        bytes(ui, "Answer", old, new, changes_only);
+    }
 }
 
 /// What is compared: sequence and time of both frames.
@@ -252,22 +395,24 @@ fn frames(
 }
 
 /// Both payloads below each other, in rows that fit.
-fn bytes(ui: &mut egui::Ui, before: &[u8], after: &[u8], changes_only: bool) {
+fn bytes(ui: &mut egui::Ui, name: &str, before: &[u8], after: &[u8], changes_only: bool) {
     let changes = byte_changes(before, after);
     ui.separator();
     ui.strong(match changes.len() {
-        0 => "Payload unchanged".to_owned(),
-        1 => "1 byte changed".to_owned(),
-        count => format!("{count} bytes changed"),
+        0 => format!("{name} unchanged"),
+        1 => format!("{name}: 1 byte changed"),
+        count => format!("{name}: {count} bytes changed"),
     });
     let length = before.len().max(after.len());
     let per_row = if ui.available_width() > 620.0 { 16 } else { 8 };
-    for start in (0..length).step_by(per_row) {
-        let row = start..(start + per_row).min(length);
-        if changes_only && !changes.iter().any(|change| row.contains(&change.index)) {
-            continue;
-        }
-        ds::table(ui, ("difference-bytes", start), false, |ui| {
+    let differs = |index: usize| before.get(index) != after.get(index);
+    let mut rows = (0..length)
+        .step_by(per_row)
+        .map(|start| start..(start + per_row).min(length))
+        .filter(|row| !changes_only || row.clone().any(differs));
+    for row in rows.by_ref().take(MAX_BYTE_ROWS) {
+        let start = row.start;
+        ds::table(ui, ("difference-bytes", name, start), false, |ui| {
             ds::table_header(ui, "Byte");
             for index in row.clone() {
                 ds::table_header(ui, &index.to_string());
@@ -276,25 +421,21 @@ fn bytes(ui: &mut egui::Ui, before: &[u8], after: &[u8], changes_only: bool) {
             for (name, data) in [("Reference", before), ("Selected", after)] {
                 ui.label(name);
                 for index in row.clone() {
-                    let changed = changes.iter().any(|change| change.index == index);
                     let byte = byte_label(data.get(index).copied());
-                    ui.label(emphasized(ui, byte, changed));
+                    ui.label(emphasized(ui, byte, differs(index)));
                 }
                 ui.end_row();
             }
         });
     }
+    let rest = rows.count();
+    if rest > 0 {
+        ui.label(format!("+{rest} more rows not shown"));
+    }
 }
 
-fn signals(
-    ui: &mut egui::Ui,
-    before: &Observed<CanFrame>,
-    after: &Observed<CanFrame>,
-    dbc: &[DbcSlot],
-    changes_only: bool,
-) {
+fn signals(ui: &mut egui::Ui, decoded: &[FrameSignals; 2], changes_only: bool) {
     ui.separator();
-    let decoded = [before, after].map(|event| decode_frame(dbc, event, MAX_INSPECTOR_SIGNALS));
     let [FrameSignals::Matched {
         entries: old,
         truncated: old_rest,
@@ -306,7 +447,7 @@ fn signals(
         entries: new,
         truncated: new_rest,
         frame_error: new_error,
-    }] = &decoded
+    }] = decoded
     else {
         ui.label("No enabled DBC defines this message.");
         return;
@@ -355,7 +496,7 @@ fn signals(
     }
     if *old_rest > 0 || *new_rest > 0 {
         ui.label(format!(
-            "Only the first {MAX_INSPECTOR_SIGNALS} signals of each frame are compared."
+            "Only the first {MAX_INSPECTOR_SIGNALS} signals of each side are compared."
         ));
     }
 }
@@ -363,6 +504,7 @@ fn signals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canexus_core::can::{CanFrameFlags, CanId};
     use canexus_core::dbc::signal::{DbcByteOrder, DbcSignalLayout, DbcSignedness};
 
     #[test]
@@ -444,11 +586,161 @@ mod tests {
         assert_eq!(names, expected);
         assert_eq!(rows[0].difference, Some(2.5));
         assert_eq!(rows[1].values[1], Ok("1 (First)".to_owned()));
-        assert_eq!(rows[2].values[0], Err("Not in this frame".to_owned()));
+        assert_eq!(rows[2].values[0], Err("Not in this message".to_owned()));
         assert_eq!(rows[3].values[1], Err("payload too short".to_owned()));
         assert_eq!(
             (&rows[4].values[0], rows[4].difference),
             (&Ok("3".to_owned()), None)
         );
+    }
+
+    /// Every text of the comparison.
+    fn texts(
+        before: &Observed<CanFrame>,
+        after: &Observed<CanFrame>,
+        view: &ViewContext<'_>,
+    ) -> Vec<String> {
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            comparison(ui, before, after, view, true);
+        });
+        output.textures_delta.clear();
+        let mut shapes: Vec<_> = output.shapes.into_iter().map(|clip| clip.shape).collect();
+        let mut texts = Vec::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(inner) => shapes.extend(inner),
+                _ => {}
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn messages_of_several_frames_are_compared_as_a_whole() {
+        use crate::j1939_transport::{
+            tests::{broadcast, config_dbc, frame},
+            TransferCollector,
+        };
+        let slots = [config_dbc(1)];
+        let mut events = broadcast(1, 0).to_vec();
+        events.extend(broadcast(4, 1000));
+        // The ninth byte, in the second packet.
+        events[5] = frame(6, 1100, 0x1CEB_FF21, &[2, 7, 40, 9, 255, 255, 255, 255]);
+        // Another message of the same sender, and one that is not finished.
+        events.push(frame(
+            7,
+            2000,
+            0x1CEC_FF21,
+            &[32, 9, 0, 2, 255, 0xE4, 0xFE, 0],
+        ));
+        events.push(frame(8, 2050, 0x1CEB_FF21, &[1; 8]));
+        events.push(frame(9, 2100, 0x1CEB_FF21, &[2; 8]));
+        events.push(frame(
+            10,
+            3000,
+            0x1CEC_FF21,
+            &[32, 10, 0, 2, 255, 0xE3, 0xFE, 0],
+        ));
+        let mut collector = TransferCollector::default();
+        collector.observe(&events);
+        let view = ViewContext {
+            dbc: &slots,
+            transfers: Some(collector.log()),
+            ..ViewContext::default()
+        };
+        // Any frame of a message stands for all of it.
+        for (before, after) in [(0, 5), (1, 3), (2, 4)] {
+            let shown = texts(&events[before], &events[after], &view);
+            for text in [
+                "Payload: 1 byte changed",
+                "EngineConfig: 1 of 2 signals changed",
+                "+64",
+            ] {
+                assert!(shown.iter().any(|shown| shown == text), "{text}: {shown:?}");
+            }
+            assert!(shown.iter().any(|text| text.starts_with("Whole message: ")));
+        }
+        let shown = texts(&events[1], &events[2], &view).join("\n");
+        assert!(shown.contains("Both frames belong to the same message."));
+        let shown = texts(&events[1], &events[7], &view).join("\n");
+        assert!(shown.contains("The reference belongs to another message: "));
+        assert!(!shown.contains("changed"), "{shown}");
+        let shown = texts(&events[0], &events[9], &view).join("\n");
+        assert!(shown.contains("Only the frames are compared"), "{shown}");
+        assert!(shown.contains("Payload unchanged"), "{shown}");
+    }
+
+    #[test]
+    fn diagnostic_requests_are_compared_with_their_answers() {
+        use crate::j1939_transport::{tests::frame, TransferCollector};
+        let frames: &[(u16, &[u8])] = &[
+            // The answer of the second read differs in its last byte and
+            // comes after "response pending".
+            (0x7e0, &[3, 0x22, 0xf1, 0x95]),
+            (0x7e8, &[0x10, 8, 0x62, 0xf1, 0x95, 1, 2, 3]),
+            (0x7e0, &[0x30, 0, 0]),
+            (0x7e8, &[0x21, 4, 5]),
+            (0x7e0, &[3, 0x22, 0xf1, 0x95]),
+            (0x7e8, &[3, 0x7f, 0x22, 0x78]),
+            (0x7e8, &[0x10, 8, 0x62, 0xf1, 0x95, 1, 2, 3]),
+            (0x7e0, &[0x30, 0, 0]),
+            (0x7e8, &[0x21, 4, 6]),
+            (0x7e0, &[2, 0x27, 1]),
+            (0x7e8, &[4, 0x67, 1, 0xaa, 0xbb]),
+            (0x7e0, &[2, 0x27, 1]),
+            (0x7e8, &[4, 0x67, 1, 0xcc, 0xdd]),
+            (0x7e1, &[2, 0x3e, 0]),
+            (0x7e9, &[2, 0x7e, 0]),
+            (0x100, &[1]),
+        ];
+        let events: Vec<_> = (0..)
+            .zip(frames)
+            .map(|(sequence, (id, data))| {
+                let mut event = frame(sequence, sequence, 0, data);
+                event.value = CanFrame::new(
+                    CanId::standard(*id).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    data.len() as u8,
+                    data,
+                )
+                .unwrap();
+                event
+            })
+            .collect();
+        let transfers = TransferCollector::default();
+        let mut uds = canexus_plugin_uds::capture::Collector::new(
+            canexus_core::session::Generation::unique().unwrap(),
+            events[0].id.source,
+            [events[0].channel].into_iter(),
+            transfers.log().uds.clone(),
+        )
+        .unwrap();
+        uds.observe(&events, std::time::Duration::ZERO);
+        let view = ViewContext {
+            transfers: Some(transfers.log()),
+            ..ViewContext::default()
+        };
+        let shown = |before: usize, after: usize| texts(&events[before], &events[after], &view);
+        // Any frame of the request or the answer stands for all of it.
+        for (before, after) in [(0, 8), (3, 4), (2, 5)] {
+            let shown = shown(before, after);
+            for text in [
+                "Whole request and answer: 0x7E0 → 0x7E8",
+                "Request unchanged",
+                "Answer: 1 byte changed",
+                "Response pending",
+            ] {
+                assert!(shown.iter().any(|shown| shown == text), "{text}: {shown:?}");
+            }
+        }
+        let secret = shown(10, 12).join("\n");
+        assert!(secret.contains("The data of this service is not kept."));
+        assert!(!secret.contains("CC"), "{secret}");
+        let same = shown(1, 3).join("\n");
+        assert!(same.contains("Both frames belong to the same request."));
+        assert!(shown(1, 14).join("\n").contains("to another ECU"));
+        assert!(shown(1, 15).join("\n").contains("another source"));
     }
 }

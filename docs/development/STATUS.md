@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-025 — Frame Difference for whole messages (2026-12-29)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2a0b3c76`; PR #681. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
+- Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) compares whole J1939 transfers and whole diagnostic requests with their answers.
+- Fixed: in a Trace with few rows the horizontal scroll bar lay on the last row and took its clicks. It now has its own space below the rows.
+- Evidence (Linux, local): Clippy; 3824 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, two short recordings): a changed value in the last packet of a J1939 broadcast, seen from the first packets; two reads of a software version with an answer in several frames; the last row of the Trace selected with one click. Not checked: native Windows use, a measurement with hardware.
+- Remaining for REQ-TRACE-055: the column "vs Reference" compares single frames; ISO-TP other than UDS; detached windows and Windows by hand.
+
 ## DEV-029 — Merge driver for Git (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8dafccb9`; PR #680. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `8dafccb9`; PR #680, merged as `2a0b3c76` with 10 of 10 checks passed on `0df99d42`. Owned scope: `canexus-project` `file_merge.rs` (new), `conflicts.rs`, sorted tables in `page_storage.rs`; CLI `project_cli/merge.rs` (new). REQ-GIT-022, DEV-DEC-169.
 - Added: [`canexus-cli project merge`](DEV-029-project-loader.md#cli-canexus-cli-project-merge-2026-12-29) merges project files by value where Git alone finds a conflict, and marks only the values that contradict each other. `--setup` registers it in a clone.
 - Fixed: a new alias, input of a computed signal or value label was written at the end of its table instead of by name, so that two people who each added one always got a conflict in Git.
 - Evidence (Linux, local): Clippy; 3821 workspace tests passed, 86 ignored. Merges in real Git repositories, also with a space and a quote in the paths. Not checked: Windows by hand; the tests run there in CI.
@@ -26,7 +34,7 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `4e702ed2`; PR #679, merged as `8dafccb9` with 9 of 9 checks passed on `d52b5614`. Owned scope: `inspector_diff.rs`, widget kind `builtin.trace_difference` in `project_pages.rs` and `main.rs`. REQ-TRACE-055, DEV-DEC-165.
 - Added: the widget [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) with bytes and signals of the reference and the selected frame side by side. The section of the Inspector has the same display instead of lines of text.
 - Evidence (Linux, local): Clippy; 3793 workspace tests passed, 86 ignored. In the running app (Xvfb, dark, virtual demo project): CAN FD and Classic frames in both views, following the selection, jump to the reference, still there after saving and a restart; the section of the Inspector.
-- Remaining for REQ-TRACE-055: whole messages of several frames; detached windows and Windows by hand.
+- Remaining for REQ-TRACE-055: see the entry for whole messages.
 
 ## DEV-008 — Share a preset of a Trace with the project (2026-12-29)
 
@@ -862,7 +870,7 @@
 - Local evidence (Linux, 1.100.0): fmt check, workspace Clippy with `-D warnings`, build and project state passed; workspace tests with all targets 3311 passed, 0 failed, 72 ignored (last benchmarks of `canexus-signal-engine` not awaited); `sdk_preview` with the built C examples, the Python tests of the SDK and the Rust helper crate passed.
 - Looked at under Xvfb with the built example and an ASC file (dark): activated after the replay had finished, matching answers green, refused ones red, answers without a command yellow; switched off, only its own frames changed.
 - Measured (release build, cloud VM): copying a frame for plugins costs the capture worker 6 to 11 ns in batches of 16 or 256 frames and about 21 ns for a single frame. The queue holds 16,384 frames, 2.25 MiB.
-- Remaining: live measurement on screen, native Windows check. CANopen: see the entry above.
+- Remaining: live measurement on screen, native Windows check. CANopen: see the entry for whole messages.
 
 ## DEV-025 / DEV-026 — One observer contract for the DBC and all protocols in the Trace (2026-12-27)
 

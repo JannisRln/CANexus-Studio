@@ -3011,7 +3011,11 @@ impl Panels<'_> {
         trace.provider_rows.clear();
         // Copied once per frame (bounded) so the row menus may edit the choices.
         let choices = trace.controls.choices.clone();
+        // A floating bar would cover the last row and take its clicks.
+        let bar = ui.spacing().scroll;
+        ui.spacing_mut().scroll.floating_allocated_width = bar.bar_width;
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.spacing_mut().scroll = bar;
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
@@ -4124,6 +4128,7 @@ for candidate in rows.iter().filter(|candidate| {
                 trace.last_offset = offset;
             }
         });
+        ui.spacing_mut().scroll = bar;
     }
 }
 
@@ -15202,6 +15207,19 @@ mod tests {
         trace: &mut Trace,
         snapshot: &Snapshot,
         frozen: bool,
+        events: Vec<egui::Event>,
+        wheel: f32,
+    ) -> (Option<Panel>, Vec<(String, egui::Rect)>) {
+        trace_frame_in(1200.0, context, trace, snapshot, frozen, events, wheel)
+    }
+
+    /// [`trace_frame`] in a window of this width.
+    fn trace_frame_in(
+        width: f32,
+        context: &egui::Context,
+        trace: &mut Trace,
+        snapshot: &Snapshot,
+        frozen: bool,
         mut events: Vec<egui::Event>,
         wheel: f32,
     ) -> (Option<Panel>, Vec<(String, egui::Rect)>) {
@@ -15218,7 +15236,7 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1200.0, 400.0),
+                egui::vec2(width, 400.0),
             )),
             events,
             ..Default::default()
@@ -15253,6 +15271,43 @@ mod tests {
 
     fn follows(trace: &Trace) -> bool {
         trace.controls.get(TraceMode::Chronological).follow
+    }
+
+    #[test]
+    fn the_horizontal_bar_leaves_the_last_row_clickable() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        // A few rows and more than fit into the panel.
+        for newest in [2, 99] {
+            let mut trace = Trace::default();
+            let page = live_page(0, newest, newest, SequenceAnchor::Latest);
+            let mut frame = |events| {
+                let shown =
+                    trace_frame_in(420.0, &context, &mut trace, &page, false, events, 0.0).1;
+                (trace.selected.map(|event| event.id.sequence), shown)
+            };
+            for _ in 0..4 {
+                frame(Vec::new());
+            }
+            let row = frame(Vec::new())
+                .1
+                .into_iter()
+                .map(|(_, rect)| rect)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .unwrap();
+            // The lower edge of the last row, where the bar was.
+            let at = egui::pos2(150.0, row.bottom() - 2.0);
+            frame(vec![egui::Event::PointerMoved(at)]);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![click(true)]);
+            frame(vec![click(false)]);
+            assert_eq!(frame(Vec::new()).0, Some(newest));
+        }
     }
 
     #[test]

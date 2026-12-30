@@ -1,7 +1,6 @@
-//! Passive hardware capture. Only completed service metadata is shared with
-//! Trace. Payloads stay in the plugin buffers; only a [`Listener`] sees them
-//! while an exchange completes, and never those of SecurityAccess and
-//! Authentication.
+//! Passive hardware capture. Trace gets the names of completed messages and,
+//! while it keeps an exchange, both of its messages, but never those of
+//! SecurityAccess and Authentication.
 use crate::names::{payload, Label, Stage};
 use crate::{
     transaction::{Finished, Tracker},
@@ -26,7 +25,8 @@ use std::{
 
 const LIMIT: usize = 4096;
 /// Most frames linked to exchanges; the oldest exchanges are dropped first.
-/// Needs about 10 MiB when full.
+/// Needs about 10 MiB when full, and at most 64 bytes more per frame for the
+/// messages.
 const MAX_LINKED_FRAMES: usize = 65_536;
 type Key = (RawEventId, ChannelId);
 
@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_listener_gets_the_payloads_except_secrets() {
-        let (seen, _) = listened(&[
+        let (seen, log) = listened(&[
             (0x7e0, &[3, 0x22, 0xf1, 0x90]),
             (0x7e8, &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
             (0x7e0, &[0x30, 0, 0]),
@@ -619,6 +619,17 @@ mod tests {
             (0x7e0, &[3, 0x28, 0x83, 1]),
         ]);
         let vin = bytes(&[0x22, 0xf1, 0x90], &[0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]);
+        // The history keeps what a listener gets.
+        let kept: Vec<_> = log
+            .exchanges()
+            .iter()
+            .map(|exchange| {
+                let messages = exchange.messages.as_ref()?;
+                Some((messages.request.clone(), messages.response.clone()))
+            })
+            .collect();
+        let heard: Vec<_> = seen.iter().map(|seen| seen.3.clone()).collect();
+        assert_eq!(kept, heard);
         assert_eq!(
             seen,
             [
@@ -774,6 +785,7 @@ mod tests {
             first_response_ns: None,
             elapsed_ns: None,
             value: None,
+            messages: None,
             frames: (from..from + 4)
                 .map(|sequence| RawEventId { source, sequence })
                 .collect(),

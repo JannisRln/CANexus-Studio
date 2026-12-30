@@ -24,10 +24,14 @@ REQ-TRACE-055, [DEV-DEC-165](DECISIONS.md). The widget **Frame Difference** (`bu
 - It shows sequence, time and the time between both, the bytes below each other, and the signals with both values and the difference. Changed values are bold and colored. Unchanged rows of bytes and unchanged signals are hidden until **Show unchanged** is on; the headings always give the number of changes.
 - A signal that only one of the frames has, as with multiplexing, counts as changed; the reason is in the tooltip of the dash.
 - Frames of another source, channel, message, direction or format are not compared.
+- If both frames belong to messages of several frames, the whole messages are compared, no matter which of their frames is selected ([DEV-DEC-170](DECISIONS.md)):
+  - J1939: bytes and signals of two complete transfers with the same PGN, sender and destination. If a transfer is incomplete, only the frames are compared, and the widget says so.
+  - Diagnostics (UDS over ISO-TP): request, answer, decoded value, number of "response pending" and total time of two requests to the same ECU, then the bytes of the request and of the answer. The bytes of SecurityAccess and Authentication are not kept and not shown.
+- At most 64 rows of bytes are shown; the number of further rows is given.
 - The Inspector keeps the comparison as a section with the same display.
 - Reference and **Show unchanged** are not saved.
 
-`inspector_diff.rs`; tests `signals_of_both_frames_are_compared_by_name`, `widgets_with_their_own_settings_can_be_added_twice_to_a_page`. Open: comparing whole messages of several frames (ISO-TP, J1939).
+`inspector_diff.rs`; tests `signals_of_both_frames_are_compared_by_name`, `messages_of_several_frames_are_compared_as_a_whole`, `diagnostic_requests_are_compared_with_their_answers`, `widgets_with_their_own_settings_can_be_added_twice_to_a_page`. Open: the column "vs Reference" of the Trace compares single frames; ISO-TP messages that are not UDS.
 
 ## Reference and deviations
 

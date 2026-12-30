@@ -118,6 +118,14 @@ impl Default for Catalog {
     }
 }
 
+/// The messages of an exchange, from the service identifier on.
+#[derive(Debug, PartialEq)]
+pub struct Messages {
+    pub request: Vec<u8>,
+    /// The final answer; `None` if there was none.
+    pub response: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct Exchange {
     pub route: Route,
@@ -128,6 +136,9 @@ pub struct Exchange {
     pub first_response_ns: Option<u64>,
     pub elapsed_ns: Option<u64>,
     pub value: Option<String>,
+    /// `None` for SecurityAccess and Authentication, whose secrets are not
+    /// kept.
+    pub messages: Option<Messages>,
     pub frames: Vec<RawEventId>,
     pub omitted: usize,
 }
@@ -240,6 +251,10 @@ impl Finished {
                 first_response_ns: item.first.and_then(|first| elapsed(item.start, first)),
                 elapsed_ns: None,
                 value: None,
+                messages: item.data.clone().map(|request| Messages {
+                    request,
+                    response: None,
+                }),
                 frames: item.group.ids,
                 omitted: item.group.omitted,
             },
@@ -451,6 +466,10 @@ impl Tracker {
                 first_response_ns: elapsed(item.start, item.first?),
                 elapsed_ns: elapsed(item.start, event.timestamp),
                 value: catalog.decode(data),
+                messages: item.data.clone().map(|request| Messages {
+                    request,
+                    response: Some(data.to_vec()),
+                }),
                 frames: item.group.ids,
                 omitted: item.group.omitted,
             },
