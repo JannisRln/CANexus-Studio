@@ -27,9 +27,9 @@ const MAX_COMPARED: usize = 64;
 const REFERENCE: &str = "Reference";
 /// Cell of a frame that cannot be compared with the reference.
 pub(crate) const OTHER_MESSAGE: &str = "Other message";
-/// Cell of a frame whose message is compared at its last frame.
 /// Why a message of several frames has no comparison.
 pub(crate) const NO_PREVIOUS_MESSAGE: &str = "no complete message before this one";
+/// Cell of a frame whose message is compared at its last frame.
 const PART_OF_MESSAGE: &str = "\u{2014}";
 
 /// Result of comparing a frame with the previous occurrence of its message.

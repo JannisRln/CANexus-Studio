@@ -81,6 +81,7 @@ fn category(id: CommandId) -> Category {
         | CommandId::StopRecording
         | CommandId::OpenRecording
         | CommandId::OpenLastRecording => Category::Measurement,
+        CommandId::NextPage | CommandId::PreviousPage | CommandId::Page(_) => Category::Pages,
         CommandId::SaveLayout
         | CommandId::RestoreLayout
         | CommandId::NewProject
@@ -116,6 +117,8 @@ pub(crate) fn icon(id: CommandId) -> ToolbarIcon {
         | CommandId::StopRecording
         | CommandId::StopMacro => ToolbarIcon::Stop,
         CommandId::Macro(_) | CommandId::ProjectMacro(_) => ToolbarIcon::Bolt,
+        CommandId::NextPage | CommandId::Page(_) => ToolbarIcon::Newer,
+        CommandId::PreviousPage => ToolbarIcon::Older,
         CommandId::StartRecording => ToolbarIcon::Record,
         CommandId::OpenRecording => ToolbarIcon::Import,
         CommandId::OpenLastRecording => ToolbarIcon::Reveal,

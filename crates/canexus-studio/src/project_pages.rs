@@ -45,7 +45,7 @@ use crate::{
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
-    Panel, Trace,
+    CommandId, Panel, Trace,
 };
 
 #[derive(Clone, Copy)]
@@ -3454,20 +3454,55 @@ impl ProjectPages {
     /// Palette entries for the other pages of the main window and for every
     /// built-in widget. Both run the transactions of the page strip and the
     /// Widgets menu.
+    /// Pages in the tab strip of the main window, in its order.
+    fn strip(&self) -> impl Iterator<Item = &WorkspacePage> {
+        let pages = self.model.pages().iter();
+        pages.filter(|page| self.has_pages() && !page.floating)
+    }
+
+    /// Place of the shown page in the tab strip, from 1.
+    pub(crate) fn shown_page_number(&self) -> Option<u8> {
+        let shown = self.model.active_page();
+        let index = self.strip().position(|page| page.id == shown)?;
+        u8::try_from(index + 1).ok()
+    }
+
+    /// The page that a page command shows, or why it shows none.
+    pub(crate) fn page_for(&self, id: CommandId) -> Result<&str, &'static str> {
+        let strip: Vec<_> = self.strip().map(|page| page.id.as_str()).collect();
+        let shown = strip
+            .iter()
+            .position(|page| *page == self.model.active_page());
+        let count = strip.len();
+        let index = match (id, shown) {
+            (CommandId::Page(number), _) => usize::from(number).wrapping_sub(1),
+            _ if count < 2 => return Err("The main window has no other page."),
+            (CommandId::PreviousPage, Some(shown)) => (shown + count - 1) % count,
+            (_, Some(shown)) => (shown + 1) % count,
+            (_, None) => 0,
+        };
+        match strip.get(index) {
+            Some(_) if shown == Some(index) => Err("This page is already shown."),
+            Some(page) => Ok(page),
+            None => Err("The main window has fewer pages."),
+        }
+    }
+
     pub(crate) fn palette_entries(
         &self,
         busy: Option<&'static str>,
     ) -> Vec<command_palette::Entry> {
         use command_palette::{Action, Category, Entry};
-        let pages = self
-            .model
-            .pages()
-            .iter()
-            .filter(|page| {
-                self.has_pages() && !page.floating && page.id != self.model.active_page()
-            })
-            .map(|page| Entry {
-                action: Action::OpenPage(page.id.clone()),
+        let pages = (1..)
+            .zip(self.strip())
+            .filter(|(_, page)| page.id != self.model.active_page())
+            .map(|(number, page)| Entry {
+                // As a command it has a key.
+                action: if CommandId::Page(number).name().is_empty() {
+                    Action::OpenPage(page.id.clone())
+                } else {
+                    Action::Command(CommandId::Page(number))
+                },
                 category: Category::Pages,
                 icon: ToolbarIcon::Newer,
                 label: format!("Go to page {}", page.name),

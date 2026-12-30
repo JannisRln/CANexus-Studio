@@ -44,20 +44,22 @@ Tests: `further_sort_columns_order_the_rows_the_ones_before_leave_equal`, `one_p
 REQ-TRACE-052, [DEV-DEC-160](DECISIONS.md). A filter judges one frame at a time. That cuts a message of several frames: only the last one carries the name and the signals, and an answer loses its request. **Related frames** in the filter bar of the chronological Trace also lists the other frames that belong to a match:
 
 - all frames of a J1939 message sent with the transport protocol, also of one that ended incomplete;
-- the request, the flow control, "response pending" and the answer of a UDS exchange. If all ECUs were asked, a matching answer brings the request but not the answers of the others; a matching request brings all of them.
+- the request, the flow control, "response pending" and the answer of a UDS exchange. If all ECUs were asked, a matching answer brings the request but not the answers of the others; a matching request brings all of them;
+- an XCP command and its answers, on the CAN IDs of the project ECUs, once their CONNECT was seen. Measured data belongs to no command;
+- all SDO frames of an access to a CANopen object: request, segments or blocks, answer or abort. This applies to channels that showed CANopen, for example by heartbeats.
 
 Rows that do not match themselves are muted, and the tooltip of **Refresh search** counts them ("Matches 1–120 of 120 · 100 of them related"). They come back even if another column filter leaves them out. What a Stop rule, the XCP button or clearing the view removes stays out. The option is off at first and saved with the view.
 
 - The search reads the history twice: first to find the messages with a match, then to list them. Both passes use the messages known at the start, and the progress covers both. The result limit counts all rows.
 - A live view reads everything again for each update, because a new frame can bring older ones; the shorter update for appended frames does not apply. If a message ends after the search, the search runs again.
 - "Matching rows only" in the export writes the related frames as well.
-- Bounds: the messages kept for the Trace anyway, 262144 frames for J1939 and 65536 frames in at most 4096 UDS exchanges, the oldest go first. An exchange keeps its first 1023 frames and the last one (before: 63).
+- Bounds: the messages kept for the Trace anyway, 262144 frames for J1939 65536 frames in at most 4096 UDS exchanges, 32768 XCP answers and 4096 SDO accesses per node; the oldest go first. An SDO access ends with the next request or after five seconds of silence. An exchange keeps its first 1023 frames and the last one (before: 63).
 
 Fixed: "Matching rows only" ignored a signal filter and wrote nothing with a Pass rule for a DBC message, because it did not know the DBC of the view. An export with a filter that cannot be applied is now refused with the reason.
 
-Limits: not for CANopen block transfers, XCP and plugins. An exchange without an answer counts from the moment it is given up (five seconds, or the next request).
+Limits: not for messages that a plugin recognizes. An exchange without an answer counts from the moment it is given up (five seconds, or the next request).
 
-Tests: `whole_messages` in `trace_query/tests.rs`, `matching_rows_can_bring_the_rest_of_their_message`, `an_export_refuses_filters_that_cannot_be_applied`, `the_oldest_exchanges_make_room_for_new_ones`.
+Tests: `whole_messages` in `trace_query/tests.rs`, `matching_rows_can_bring_the_rest_of_their_message`, `an_export_refuses_filters_that_cannot_be_applied`, `the_oldest_exchanges_make_room_for_new_ones`, `an_sdo_access_has_all_its_frames`.
 
 ## Asynchrony
 

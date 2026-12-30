@@ -17,7 +17,11 @@ use canexus_studio::design_system::{self, ThemeTokens};
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
 
-use crate::trace_projection::{MessageIdentity, TraceRow};
+use crate::{
+    dbc_library::DbcSlot,
+    j1939_transport::{shown_transfer, transports_message, TransferLog},
+    trace_projection::{MessageIdentity, TraceRow},
+};
 
 /// Width in points of the symbol cell next to the disclosure control.
 const SYMBOL_WIDTH: f32 = 20.0;
@@ -548,8 +552,18 @@ impl ShownPayloads {
     /// that differ from the previous frame of the message and those that
     /// changed on screen within [`BYTE_HOLD`]. Also returns the seconds until
     /// the first held byte is due.
-    pub(crate) fn changes(&mut self, row: &TraceRow<'_>, now: f64) -> (ByteChanges, Option<f64>) {
-        let mut result = previous_changes(row);
+    pub(crate) fn changes(
+        &mut self,
+        slots: &[DbcSlot],
+        transfers: Option<&TransferLog>,
+        row: &TraceRow<'_>,
+        now: f64,
+    ) -> (ByteChanges, Option<f64>) {
+        let mut result = previous_changes(slots, transfers, row);
+        if transports_message(slots, row.event) {
+            // Another packet on screen is not a change of its bytes.
+            return (result, None);
+        }
         let data = row.event.value.data();
         let sequence = row.event.id.sequence;
         if self.0.len() > MAX_TRACKED {
@@ -600,8 +614,25 @@ fn first_shown(sequence: u64, data: &[u8]) -> ShownBytes {
     }
 }
 
-/// Bytes that differ from the previous comparable frame of the message.
-pub(crate) fn previous_changes(row: &TraceRow<'_>) -> ByteChanges {
+/// Bytes that differ from the previous comparable frame of the message. A
+/// packet of a J1939 message of several frames is compared with the same place
+/// in the message before.
+pub(crate) fn previous_changes(
+    slots: &[DbcSlot],
+    transfers: Option<&TransferLog>,
+    row: &TraceRow<'_>,
+) -> ByteChanges {
+    if transports_message(slots, row.event) {
+        // Without a frame before this one the view compares nothing.
+        let transfer = row
+            .previous
+            .and_then(|_| shown_transfer(slots, transfers, row.event));
+        let changed = transfer.and_then(|transfer| transfer.changed_bytes(row.event));
+        return changed.map_or_else(ByteChanges::default, |changed| ByteChanges {
+            changed,
+            compared: true,
+        });
+    }
     let Ok(previous) = crate::trace_change::comparable_previous(row) else {
         return ByteChanges::default();
     };
@@ -841,9 +872,12 @@ mod tests {
     #[test]
     fn bytes_are_compared_with_the_previous_frame() {
         let (old, new) = (frame(1, &[1, 2, 3]), frame(2, &[1, 9, 3, 4]));
-        assert_eq!(previous_changes(&row(&new, None)), ByteChanges::default());
         assert_eq!(
-            previous_changes(&row(&new, Some(&old))),
+            previous_changes(&[], None, &row(&new, None)),
+            ByteChanges::default()
+        );
+        assert_eq!(
+            previous_changes(&[], None, &row(&new, Some(&old))),
             ByteChanges {
                 changed: 0b1010,
                 compared: true,
@@ -854,23 +888,60 @@ mod tests {
             gap_since_previous: true,
             ..row(&new, Some(&old))
         };
-        assert_eq!(previous_changes(&gap), ByteChanges::default());
+        assert_eq!(previous_changes(&[], None, &gap), ByteChanges::default());
+    }
+
+    #[test]
+    fn a_packet_is_compared_with_the_same_place_in_the_message_before() {
+        use crate::j1939_transport::{
+            tests::{broadcast, config_dbc, frame},
+            TransferCollector,
+        };
+        let slots = [config_dbc(1)];
+        let mut events = broadcast(1, 0).to_vec();
+        events.extend(broadcast(4, 1000));
+        // The ninth byte of the message changes, and so does the filling.
+        events[5] = frame(6, 1100, 0x1CEB_FF21, &[2, 7, 40, 9, 0, 0, 0, 0]);
+        let mut collector = TransferCollector::default();
+        collector.observe(&events);
+        let log = Some(collector.log());
+        let mut shown = ShownPayloads::default();
+        let mut changes = |index: usize| {
+            // The frame before is another packet of the same message.
+            let row = row(&events[index], index.checked_sub(1).map(|at| &events[at]));
+            let still = previous_changes(&slots, log, &row);
+            assert_eq!(shown.changes(&slots, log, &row, 1.0), (still, None));
+            still
+        };
+        let compared = |changed| ByteChanges {
+            changed,
+            compared: true,
+        };
+        for alone in 0..4 {
+            assert_eq!(changes(alone), ByteChanges::default(), "{alone}");
+        }
+        assert_eq!([changes(4), changes(5)], [compared(0), compared(0b100)]);
+        let alone = previous_changes(&slots, log, &row(&events[5], None));
+        assert_eq!(alone, ByteChanges::default());
+        // Without a J1939 DBC they are ordinary frames.
+        let last = row(&events[5], Some(&events[4]));
+        assert!(previous_changes(&[], log, &last).changed & 1 == 1);
     }
 
     #[test]
     fn a_changed_byte_stays_emphasized_for_a_moment() {
         let (a, b, c) = (frame(1, &[1, 2]), frame(2, &[1, 7]), frame(3, &[1, 7]));
         let mut shown = ShownPayloads::default();
-        let (first, due) = shown.changes(&row(&a, None), 0.0);
+        let (first, due) = shown.changes(&[], None, &row(&a, None), 0.0);
         assert_eq!((first, due), (ByteChanges::default(), None));
-        let (changed, due) = shown.changes(&row(&b, Some(&a)), 1.0);
+        let (changed, due) = shown.changes(&[], None, &row(&b, Some(&a)), 1.0);
         assert_eq!(changed.changed, 0b10);
         assert_eq!(due, Some(BYTE_HOLD));
-        let (held, _) = shown.changes(&row(&c, Some(&b)), 1.5);
+        let (held, _) = shown.changes(&[], None, &row(&c, Some(&b)), 1.5);
         assert_eq!(held.changed, 0b10, "the next equal frame does not hide it");
-        let (settled, due) = shown.changes(&row(&c, Some(&b)), 2.5);
+        let (settled, due) = shown.changes(&[], None, &row(&c, Some(&b)), 2.5);
         assert_eq!((settled.changed, due), (0, None));
-        let (back, _) = shown.changes(&row(&a, None), 2.6);
+        let (back, _) = shown.changes(&[], None, &row(&a, None), 2.6);
         assert_eq!(back.changed, 0, "paging back is not a change");
     }
 

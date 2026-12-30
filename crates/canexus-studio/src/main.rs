@@ -3649,9 +3649,9 @@ impl Panels<'_> {
                             } else {
                                 let bytes = if column == Column::Data {
                                     let (changes, due) = if mode == TraceMode::Fixed {
-                                        trace.shown_payloads.changes(row, now)
+                                        trace.shown_payloads.changes(dbc, view.transfers, row, now)
                                     } else {
-                                        (trace_style::previous_changes(row), None)
+                                        (trace_style::previous_changes(dbc, view.transfers, row), None)
                                     };
                                     if let Some(due) = due {
                                         ui.ctx().request_repaint_after(
@@ -4571,7 +4571,7 @@ fn column_filter_controls(
     }
     if mode == TraceMode::Chronological {
         ds::checkbox(ui, &mut controls.related, "Related frames").on_hover_text(
-            "Also list the other frames of a J1939 message or a diagnostic request with its answer when one of them matches, muted. Frames a Stop rule leaves out stay out.",
+            "Also list the other frames of a J1939 message, a diagnostic request, an XCP command or an SDO access with its answers when one of them matches, muted. Frames a Stop rule leaves out stay out.",
         );
     }
     ui.weak(if whole_history {
@@ -5728,6 +5728,11 @@ enum CommandId {
     OpenRecording,
     /// Open the recording completed last in this session.
     OpenLastRecording,
+    /// Show the page after the shown one in the main window.
+    NextPage,
+    PreviousPage,
+    /// Show a page of the main window by its place, from 1.
+    Page(u8),
     /// Run a macro of the user, by its place in the settings.
     Macro(u8),
     /// Run a macro of the open project, by its place in the menu.
@@ -5842,6 +5847,72 @@ const COMMANDS: &[Command] = &[
         name: "recording.open",
         label: "Open recording",
         keywords: "replay offline import load log file pcapng asc blf mf4 mdf4",
+    },
+    Command {
+        id: CommandId::NextPage,
+        name: "page.next",
+        label: "Next page",
+        keywords: "switch show tab forward",
+    },
+    Command {
+        id: CommandId::PreviousPage,
+        name: "page.previous",
+        label: "Previous page",
+        keywords: "switch show tab back",
+    },
+    Command {
+        id: CommandId::Page(1),
+        name: "page.1",
+        label: "Page 1",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(2),
+        name: "page.2",
+        label: "Page 2",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(3),
+        name: "page.3",
+        label: "Page 3",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(4),
+        name: "page.4",
+        label: "Page 4",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(5),
+        name: "page.5",
+        label: "Page 5",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(6),
+        name: "page.6",
+        label: "Page 6",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(7),
+        name: "page.7",
+        label: "Page 7",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(8),
+        name: "page.8",
+        label: "Page 8",
+        keywords: "switch show tab go to",
+    },
+    Command {
+        id: CommandId::Page(9),
+        name: "page.9",
+        label: "Page 9",
+        keywords: "switch show tab go to",
     },
     Command {
         id: CommandId::StopMacro,
@@ -6762,6 +6833,10 @@ impl App {
             CommandId::StopCapture | CommandId::StopAllTransmit => !measuring,
             CommandId::StartRecording => recording,
             CommandId::StopRecording => !recording,
+            CommandId::Page(number) => {
+                let pages = self.project_pages.as_ref();
+                pages.is_some_and(|pages| pages.shown_page_number() == Some(number))
+            }
             _ => false,
         }
     }
@@ -9282,6 +9357,18 @@ impl App {
         {
             return Some("Create a project page first.");
         }
+        if matches!(
+            id,
+            CommandId::NextPage | CommandId::PreviousPage | CommandId::Page(_)
+        ) {
+            let Some(pages) = &self.project_pages else {
+                return Some("Open a project first.");
+            };
+            if self.project.workspace_busy() {
+                return Some("Wait for the project operation to finish.");
+            }
+            return pages.page_for(id).err();
+        }
         if self.project.open_project().is_some() {
             match id {
                 CommandId::ShowBusStatistics | CommandId::ShowAccessAudit => {
@@ -9704,6 +9791,13 @@ impl App {
                     capture.stop();
                 }
             }
+            CommandId::NextPage | CommandId::PreviousPage | CommandId::Page(_) => {
+                let pages = self.project_pages.as_ref();
+                if let Some(Ok(page)) = pages.map(|pages| pages.page_for(id)) {
+                    let page = page.to_owned();
+                    self.apply_page_command(canexus_project::WorkspaceCommand::SelectPage { page });
+                }
+            }
             CommandId::Macro(index) => {
                 let macros = &self.shell_preferences.commands().macros;
                 if let Some(item) = macros.get(usize::from(index)).cloned() {
@@ -10020,6 +10114,12 @@ impl App {
         let project_open = self.project.open_project().is_some();
         let mut entries =
             command_palette::command_entries(project_open, |id| self.command_availability(id));
+        // The pages of the project are listed by their names.
+        entries.retain(|entry| {
+            let numbered =
+                |action: &_| matches!(action, command_palette::Action::Command(CommandId::Page(_)));
+            !numbered(&entry.action)
+        });
         let macros = &self.shell_preferences.commands().macros;
         entries.extend(command_palette::macro_entries(macros, |id| {
             self.command_availability(id)
@@ -12853,7 +12953,10 @@ mod tests {
         assert_eq!(app.layout.panels().len(), widgets);
 
         let page = best(&app, "page xcp");
-        assert_eq!(page, Entry::OpenPage("xcp".into()));
+        let pages = app.project_pages.as_ref().unwrap().model().pages();
+        let place = pages.iter().position(|page| page.id == "xcp").unwrap() + 1;
+        let shows_xcp = Entry::Command(CommandId::Page(place as u8));
+        assert_eq!(page, shows_xcp);
         app.run_palette_action(page);
         assert_eq!(
             app.project_pages.as_ref().unwrap().model().active_page(),
@@ -12863,8 +12966,46 @@ mod tests {
         assert!(!app
             .palette_entries()
             .iter()
-            .any(|entry| entry.action == Entry::OpenPage("xcp".into())));
+            .any(|entry| entry.action == shows_xcp));
         assert!(app.capture.is_none());
+    }
+
+    #[test]
+    fn pages_are_shown_by_place_and_by_direction() {
+        let event = captured_fixture().rows[0];
+        let (mut app, _directory) = app_with_plot(&event);
+        let ids: Vec<_> = {
+            let pages = app.project_pages.as_ref().unwrap().model().pages();
+            pages.iter().map(|page| page.id.clone()).collect()
+        };
+        app.execute_command(CommandId::Page(1));
+        assert_eq!(active_page(&app), ids[0]);
+        let shown = Some("This page is already shown.");
+        assert_eq!(app.command_availability(CommandId::Page(1)), shown);
+        for id in ids.iter().skip(1).chain([&ids[0]]) {
+            app.execute_command(CommandId::NextPage);
+            assert_eq!(active_page(&app), id);
+        }
+        app.execute_command(CommandId::PreviousPage);
+        assert_eq!(active_page(&app), ids.last().unwrap());
+        let missing = CommandId::Page(9);
+        assert!(ids.len() < 9 && app.command_availability(missing).is_some());
+
+        // In a macro the shown page is not an error, and a missing one is.
+        app.shell_preferences.commands_mut().macros = vec![macros::Macro {
+            name: "Pages".into(),
+            keys: None,
+            steps: ["page.1", "page.1", "page.next", "page.9"]
+                .map(|name| macros::Step::Run(name.into()))
+                .to_vec(),
+        }];
+        app.execute_command(CommandId::Macro(0));
+        let ctx = egui::Context::default();
+        for page in [&ids[0], &ids[0], &ids[1], &ids[1]] {
+            app.advance_macro(&ctx);
+            assert_eq!(active_page(&app), page);
+        }
+        assert_eq!(app.running_macro.as_ref().unwrap().progress(), (4, 4));
     }
 
     #[test]

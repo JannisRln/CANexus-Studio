@@ -39,10 +39,22 @@ const MAX_NETWORKS: usize = 64;
 const MAX_WATCHED: usize = 256;
 /// Most block transfers remembered per node; the oldest are dropped first.
 const MAX_BLOCKS: usize = 1024;
-/// Silence of a node's SDO connection that ends a block transfer.
+/// Most SDO accesses remembered per node; the oldest are dropped first.
+const MAX_ACCESSES: usize = 4096;
+/// Silence of a node's SDO connection that ends an access.
 const BLOCK_TIMEOUT_NS: i128 = 5_000_000_000;
 
 type Network = (SourceId, ChannelId);
+
+/// The SDO connection between the client and one node.
+pub type SdoConnection = (SourceId, ChannelId, NodeId);
+
+/// The connection of an SDO frame, by its identifier alone.
+#[must_use]
+pub fn sdo_connection(event: &Observed<CanFrame>) -> Option<SdoConnection> {
+    let (node, _) = sdo::endpoint(&event.value)?;
+    Some((event.id.source, event.channel, node))
+}
 
 /// Block transfers of one node by the sequence of their first and last frame.
 /// Their data frames have no command byte, so they look like other commands.
@@ -90,6 +102,16 @@ pub struct Networks {
     known: Arc<[OnceLock<Network>]>,
     revision: Arc<AtomicU64>,
     blocks: Arc<Mutex<HashMap<(Network, NodeId), Blocks>>>,
+    accesses: Arc<Mutex<Accesses>>,
+}
+
+/// SDO accesses by the sequence of their first frame, with that of the last.
+/// A node answers one access at a time, so all frames between belong to it.
+#[derive(Debug, Default)]
+struct Accesses {
+    ranges: HashMap<SdoConnection, BTreeMap<u64, u64>>,
+    /// Accesses added so far.
+    added: u64,
 }
 
 impl Default for Networks {
@@ -98,6 +120,7 @@ impl Default for Networks {
             known: (0..MAX_NETWORKS).map(|_| OnceLock::new()).collect(),
             revision: Arc::default(),
             blocks: Arc::default(),
+            accesses: Arc::default(),
         }
     }
 }
@@ -120,6 +143,48 @@ impl Networks {
         if !self.contains(network) && self.known.iter().any(|slot| slot.set(network).is_ok()) {
             self.revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    fn accesses(&self) -> MutexGuard<'_, Accesses> {
+        self.accesses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes when a further SDO access is known, also on a channel that is
+    /// not recognized.
+    #[must_use]
+    pub fn sdo_revision(&self) -> u64 {
+        self.accesses().added
+    }
+
+    /// The accesses on each SDO connection of the recognized channels: the
+    /// sequences of the first and the last frame, in ascending order.
+    #[must_use]
+    pub fn sdo_accesses(&self) -> Vec<(SdoConnection, Vec<(u64, u64)>)> {
+        let accesses = self.accesses();
+        accesses
+            .ranges
+            .iter()
+            .filter(|((source, channel, _), _)| self.contains((*source, *channel)))
+            .map(|(connection, ranges)| {
+                let ranges = ranges.iter().map(|(&first, &last)| (first, last));
+                (*connection, ranges.collect())
+            })
+            .collect()
+    }
+
+    /// Notes that the access from `first` on goes at least up to `last`.
+    fn extend_access(&self, connection: SdoConnection, first: u64, last: u64) {
+        let mut accesses = self.accesses();
+        let ranges = accesses.ranges.entry(connection).or_default();
+        // A replay loop sees the same frames again.
+        let known = ranges.len();
+        let end = ranges.entry(first).or_insert(last);
+        *end = last.max(*end);
+        let new = ranges.len() > known;
+        if ranges.len() > MAX_ACCESSES {
+            ranges.pop_first();
+        }
+        accesses.added = accesses.added.wrapping_add(new.into());
     }
 
     fn blocks(&self) -> MutexGuard<'_, HashMap<(Network, NodeId), Blocks>> {
@@ -150,6 +215,43 @@ struct Watch {
     /// Object of the last request to each node.
     requests: HashMap<NodeId, Object>,
     running: HashMap<NodeId, Running>,
+    /// First frame of the last SDO access to each node and the time of its
+    /// latest one.
+    accesses: HashMap<NodeId, (u64, EventTimestamp)>,
+}
+
+impl Watch {
+    /// Assigns an SDO frame to the access that it starts or continues.
+    fn follow_access(
+        &mut self,
+        networks: &Networks,
+        (node, side): (NodeId, Side),
+        event: &Observed<CanFrame>,
+    ) {
+        let now = event.timestamp;
+        // The data frames of a block have no command.
+        let in_block = self
+            .running
+            .get(&node)
+            .is_some_and(|running| !silent(running.time, now));
+        let starts = side == Side::Client
+            && !in_block
+            && match event.value.data()[0] {
+                0x20..=0x5f => true,
+                command => block_receiver(side, command).is_some(),
+            };
+        let first = match self.accesses.get(&node) {
+            _ if starts => event.id.sequence,
+            Some((first, before)) if !silent(*before, now) => *first,
+            _ => {
+                self.accesses.remove(&node);
+                return;
+            }
+        };
+        self.accesses.insert(node, (first, now));
+        let connection = (event.id.source, event.channel, node);
+        networks.extend_access(connection, first, event.id.sequence);
+    }
 }
 
 /// Finds CANopen channels and block transfers in the ordered frames of one
@@ -180,6 +282,7 @@ impl Recognizer {
             }
             watch.heartbeats.clear();
             watch.requests.clear();
+            watch.accesses.clear();
         }
     }
 
@@ -204,6 +307,7 @@ impl Recognizer {
         if event.value.data_len() != 8 {
             return;
         }
+        watch.follow_access(networks, (node, side), event);
         let command = event.value.data()[0];
         let sequence = event.id.sequence;
         if let Some(running) = watch.running.get_mut(&node) {
@@ -583,6 +687,58 @@ mod tests {
     const READ: (u16, &[u8]) = (0x605, &[0x40, 0x18, 0x10, 1, 0, 0, 0, 0]);
     const ANSWER: (u16, &[u8]) = (0x585, &[0x43, 0x18, 0x10, 1, 0x4f, 1, 0, 0]);
     const OPERATIONAL: (u16, &[u8]) = (0x705, &[5]);
+
+    #[test]
+    fn an_sdo_access_has_all_its_frames() {
+        let mut events = frames(&[
+            // An answer without its request.
+            ANSWER,
+            READ,
+            ANSWER,
+            // Another node in between has its own connection.
+            (0x606, &[0x40, 0, 0x10, 0, 0, 0, 0, 0]),
+            // Read in segments.
+            (0x605, &[0x40, 8, 0x10, 0, 0, 0, 0, 0]),
+            (0x586, &[0x43, 0, 0x10, 0, 0, 0, 0, 0]),
+            (0x585, &[0x41, 8, 0x10, 0, 9, 0, 0, 0]),
+            (0x605, &[0x60, 0, 0, 0, 0, 0, 0, 0]),
+            (0x585, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            // Block download; the first data frame looks like a request.
+            (0x605, &[0xc2, 0, 0x20, 1, 9, 0, 0, 0]),
+            (0x585, &[0xa0, 0, 0x20, 1, 0x7f, 0, 0, 0]),
+            (0x605, &[0x40, 1, 2, 3, 4, 5, 6, 7]),
+            (0x585, &[0xa2, 1, 0x7f, 0, 0, 0, 0, 0]),
+            (0x605, &[0xd5, 0, 0, 0, 0, 0, 0, 0]),
+            (0x585, &[0xa1, 0, 0, 0, 0, 0, 0, 0]),
+            READ,
+        ]);
+        // Long after the request nothing belongs to it.
+        events.push(at(16, 60_000, ANSWER.0, ANSWER.1));
+        let networks = recognized(&events);
+        let mut accesses = networks.sdo_accesses();
+        accesses.sort_unstable_by_key(|((_, _, node), _)| node.get());
+        let ranges: Vec<_> = accesses.into_iter().map(|(_, ranges)| ranges).collect();
+        let five = vec![(1, 2), (4, 8), (9, 14), (15, 15)];
+        assert_eq!(ranges, [five.clone(), vec![(3, 5)]]);
+        assert_eq!(networks.sdo_revision(), 5);
+
+        // The same frames again, and a gap in the middle of an access.
+        let mut recognizer = Recognizer::default();
+        recognizer.observe(&networks, &events[..5]);
+        recognizer.interrupt(&networks);
+        recognizer.observe(&networks, &events[6..8]);
+        let of_five = |networks: &Networks| {
+            let mut accesses = networks.sdo_accesses().into_iter();
+            accesses
+                .find(|((_, _, node), _)| node.get() == 5)
+                .unwrap()
+                .1
+        };
+        assert_eq!(of_five(&networks), five);
+        // Without evidence of CANopen the frames can be anything.
+        let alone = recognized(&frames(&[READ]));
+        assert!(alone.sdo_accesses().is_empty() && alone.sdo_revision() == 1);
+    }
 
     #[test]
     fn an_sdo_answer_is_good_and_an_abort_is_bad() {
