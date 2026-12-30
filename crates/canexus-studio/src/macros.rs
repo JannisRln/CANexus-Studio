@@ -5,6 +5,7 @@
 //! the host asks once per frame for the next action.
 
 pub(crate) mod editor;
+pub(crate) mod shared;
 
 use std::{
     collections::BTreeSet,
@@ -60,6 +61,21 @@ fn command(name: &str) -> Option<CommandId> {
         .iter()
         .find(|command| command.name == name && usable(command.id))
         .map(|command| command.id)
+}
+
+/// The steps of a macro as a list to read.
+pub(crate) fn steps_text(item: &Macro) -> String {
+    let lines = item.steps.iter().enumerate().map(|(index, step)| {
+        let text = match step {
+            Step::WaitMs(ms) => format!("Wait {} s", f64::from(*ms) / 1000.0),
+            Step::Run(name) => match COMMANDS.iter().find(|command| command.name == name) {
+                Some(command) if usable(command.id) => command.label.to_owned(),
+                _ => format!("Unknown: {name}"),
+            },
+        };
+        format!("{}. {text}", index + 1)
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Checks the macros of the user; the error is shown in the settings.

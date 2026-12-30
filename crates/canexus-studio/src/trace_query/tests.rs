@@ -402,7 +402,7 @@ fn fixed_history_predecessors_follow_aggregate_identity_across_result_pages() {
     row.previous = fenced.stats[0].previous.as_ref();
     row.gap_since_previous = fenced.stats[0].gap_since_previous;
     assert!(matches!(
-        crate::trace_change::row_change(&[], &row),
+        crate::trace_change::row_change(&[], None, &row),
         crate::trace_change::Change::Unknown(_)
     ));
 }

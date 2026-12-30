@@ -678,11 +678,13 @@ impl Trace {
         rows.retain(|row| filters.matches(row, ctx));
         if self.changed_only() {
             let unknown = self.controls.changed_unknown;
-            rows.retain(|row| match trace_change::row_change(ctx.dbc, row) {
-                trace_change::Change::Changed { .. } => true,
-                trace_change::Change::Unknown(_) => unknown,
-                trace_change::Change::Unchanged => false,
-            });
+            rows.retain(
+                |row| match trace_change::row_change(ctx.dbc, ctx.transfers, row) {
+                    trace_change::Change::Changed { .. } => true,
+                    trace_change::Change::Unknown(_) => unknown,
+                    trace_change::Change::Unchanged => false,
+                },
+            );
         }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -3252,7 +3254,7 @@ impl Panels<'_> {
             let highlight_ms = trace.controls.highlight_ms.filter(|_| mode == TraceMode::Fixed);
             if let Some(duration) = highlight_ms {
                 let live = trace.page_anchor == SequenceAnchor::Latest;
-                trace.change_marks.observe(dbc, &rows, live, now);
+                trace.change_marks.observe(dbc, view.transfers, &rows, live, now);
                 if let Some(remaining) = trace.change_marks.next_expiry(now, duration) {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
@@ -4132,6 +4134,25 @@ for candidate in rows.iter().filter(|candidate| {
     }
 }
 
+/// A row of the macro menu with its actions at the far end.
+fn macro_row<R>(
+    ui: &mut egui::Ui,
+    actions: impl FnOnce(&mut egui::Ui) -> R,
+    entry: impl FnOnce(&mut egui::Ui),
+) -> R {
+    ui.horizontal(|ui| {
+        let end = egui::Layout::right_to_left(egui::Align::Center);
+        ui.with_layout(end, |ui| {
+            let result = actions(ui);
+            let rest = egui::Layout::left_to_right(egui::Align::Center);
+            ui.with_layout(rest, entry);
+            result
+        })
+        .inner
+    })
+    .inner
+}
+
 /// The side editor must never displace the entire table in a small viewport.
 fn trace_side_width(enabled: bool, available: f32) -> Option<f32> {
     (enabled && available >= 740.0).then(|| (available * 0.26).clamp(296.0, 384.0))
@@ -4681,10 +4702,10 @@ fn column_tooltip(column: Column) -> &'static str {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
         Column::Change => {
-            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. A J1939 message of several frames is compared at its last frame with the same message before it. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
         }
         Column::Reference => {
-            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
+            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". J1939 messages of several frames and diagnostic requests are compared as a whole, at their last frame. The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
         }
         Column::Plugin { .. } => {
             "Computed by the plugin of this view for the displayed frames. \"\u{2026}\" is not computed yet, a muted value belongs to an earlier frame of a Fixed row, \"\u{2014}\" does not apply. Not sortable or filterable.\n"
@@ -4693,14 +4714,11 @@ fn column_tooltip(column: Column) -> &'static str {
     }
 }
 
-/// Comparison of `event` with the view's pinned reference: the reference
-/// frame itself, another message (not comparable), or what changed.
+/// Comparison of `event` with the view's pinned reference.
 fn reference_cell(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> String {
     match view.reference {
         None => "\u{2014}".to_owned(),
-        Some(reference) if reference.id == event.id => "Reference".to_owned(),
-        Some(reference) if !same_identity(reference, event) => "Other message".to_owned(),
-        Some(reference) => trace_change::compare(view.dbc, Some(reference), event).text(),
+        Some(reference) => trace_change::reference_text(view.dbc, view.transfers, reference, event),
     }
 }
 
@@ -4750,7 +4768,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_timing::status(view.timing, event).to_owned(),
-        Column::Change => trace_change::row_change(view.dbc, row).text(),
+        Column::Change => trace_change::row_change(view.dbc, view.transfers, row).text(),
         Column::Reference => reference_cell(view, event),
         Column::Plugin { index, .. } => view
             .plugin
@@ -4871,7 +4889,7 @@ fn quiet_cell(column: Column, text: &str) -> bool {
         || match column {
             Column::Plugin { .. } => text == trace_values::PENDING,
             Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
-            Column::Reference => text == "Unchanged" || text == "Other message",
+            Column::Reference => text == "Unchanged" || text == trace_change::OTHER_MESSAGE,
             _ => false,
         }
 }
@@ -5415,6 +5433,7 @@ struct App {
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
     running_macro: Option<macros::Running>,
+    project_macros: macros::shared::Shared,
     /// Chronological status message log (GUI-thread events only).
     write_console: write_console::Host,
     generators: generator_panel::GeneratorHost,
@@ -5711,6 +5730,8 @@ enum CommandId {
     OpenLastRecording,
     /// Run a macro of the user, by its place in the settings.
     Macro(u8),
+    /// Run a macro of the open project, by its place in the menu.
+    ProjectMacro(u8),
     /// End the running macro. What its steps started goes on.
     StopMacro,
 }
@@ -6249,6 +6270,7 @@ impl App {
             generators: generator_panel::GeneratorHost::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             trace_presets: trace_presets::TracePresets::default(),
+            project_macros: macros::shared::Shared::default(),
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
                 columns: trace_columns,
@@ -6360,11 +6382,49 @@ impl App {
     }
 
     fn macro_menu(&mut self, ui: &mut egui::Ui) {
+        // The actions stand at the far end of each row.
+        ui.set_max_width(300.0);
         let keymap = keymap::current(ui.ctx());
-        for (id, item) in (0..).map(CommandId::Macro).zip(keymap.macros()) {
-            self.menu_command(ui, id, &item.name);
+        let shared = self.project_macros.macros().to_vec();
+        if !shared.is_empty() {
+            ui.weak("In the project");
         }
-        if !keymap.macros().is_empty() {
+        for (id, (file, item)) in (0..).map(CommandId::ProjectMacro).zip(&shared) {
+            ui.push_id(file, |ui| self.project_macro(ui, id, file, item));
+        }
+        if !shared.is_empty() && !keymap.macros().is_empty() {
+            ui.separator();
+            ui.weak("On this computer");
+        }
+        let project = self.project.open_project().is_some();
+        for (index, (id, item)) in (0..).map(CommandId::Macro).zip(keymap.macros()).enumerate() {
+            ui.push_id(index, |ui| {
+                if !project {
+                    self.menu_command(ui, id, &item.name);
+                    return;
+                }
+                let name = &item.name;
+                let label = if self.project_macros.contains(name) {
+                    format!("Replace macro {name} in the project")
+                } else {
+                    format!("Share macro {name} with the project")
+                };
+                let hint = format!("{label}. Its file is written when you save the project.");
+                let share = |ui: &mut egui::Ui| {
+                    toolbar_icon(ui, ToolbarIcon::Export, &label, &hint, None, true).clicked()
+                };
+                if macro_row(ui, share, |ui| self.menu_command(ui, id, name)) {
+                    self.project_macros.share(item);
+                    self.layout_message = Some(format!(
+                        "Macro '{name}' is in the project. Save the project to write it."
+                    ));
+                }
+            });
+        }
+        if let Some(error) = self.project_macros.error() {
+            ds::status(ui, StatusKind::Error, &format!("Not shared: {error}"));
+        }
+        if !shared.is_empty() || !keymap.macros().is_empty() {
             ui.separator();
             self.menu_command(ui, CommandId::StopMacro, "Stop macro");
         }
@@ -6374,6 +6434,43 @@ impl App {
             .clicked()
         {
             self.shell_preferences.open_macros();
+        }
+    }
+
+    /// A macro of the project in the menu, with its steps in the tooltip.
+    fn project_macro(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: CommandId,
+        file: &str,
+        item: &Result<macros::Macro, String>,
+    ) {
+        let name = item.as_ref().map_or(file, |item| &item.name);
+        let (mut delete, mut copy) = (false, false);
+        let actions = |ui: &mut egui::Ui| {
+            let label = format!("Delete macro {name} from the project");
+            let hint = format!("{label}. Its file is deleted when you save the project.");
+            delete = toolbar_icon(ui, ToolbarIcon::Delete, &label, &hint, None, true).clicked();
+            let label = format!("Copy macro {name} to this computer");
+            let hint = format!("{label}, to change it or give it a key.");
+            copy = toolbar_icon(ui, ToolbarIcon::Copy, &label, &hint, None, item.is_ok()).clicked();
+        };
+        macro_row(ui, actions, |ui| match item {
+            Ok(item) => {
+                let row = ui.scope(|ui| self.menu_command(ui, id, name)).response;
+                row.on_hover_text(macros::steps_text(item));
+            }
+            Err(error) => {
+                ui.add_enabled(false, icon_button(ToolbarIcon::Bolt, name))
+                    .on_disabled_hover_text(format!("{name} cannot be used: {error}"));
+            }
+        });
+        if delete {
+            self.project_macros.delete(file.to_owned());
+        }
+        if let Some(item) = item.as_ref().ok().filter(|_| copy) {
+            self.shell_preferences.copy_macro(item);
+            ui.close();
         }
     }
 
@@ -6624,11 +6721,7 @@ impl App {
         self.write_console.console.push(severity, "Macro", text);
     }
 
-    fn start_macro(&mut self, index: u8) {
-        let macros = &self.shell_preferences.commands().macros;
-        let Some(item) = macros.get(usize::from(index)) else {
-            return;
-        };
+    fn start_macro(&mut self, item: &macros::Macro) {
         let name = item.name.clone();
         match macros::Running::start(item, Instant::now()) {
             Ok(running) => {
@@ -9271,7 +9364,9 @@ impl App {
         if id == CommandId::DiscardMeasurement {
             return self.discard_unavailable();
         }
-        if matches!(id, CommandId::Macro(_)) && self.running_macro.is_some() {
+        if matches!(id, CommandId::Macro(_) | CommandId::ProjectMacro(_))
+            && self.running_macro.is_some()
+        {
             return Some("Another macro is running.");
         }
         if id == CommandId::StopMacro && self.running_macro.is_none() {
@@ -9609,7 +9704,17 @@ impl App {
                     capture.stop();
                 }
             }
-            CommandId::Macro(index) => self.start_macro(index),
+            CommandId::Macro(index) => {
+                let macros = &self.shell_preferences.commands().macros;
+                if let Some(item) = macros.get(usize::from(index)).cloned() {
+                    self.start_macro(&item);
+                }
+            }
+            CommandId::ProjectMacro(index) => {
+                if let Some(item) = self.project_macros.get(index).cloned() {
+                    self.start_macro(&item);
+                }
+            }
             // Ended above, like for every stop command.
             CommandId::StopMacro => {}
             CommandId::DiscardMeasurement => self.discard_open = true,
@@ -9917,6 +10022,10 @@ impl App {
             command_palette::command_entries(project_open, |id| self.command_availability(id));
         let macros = &self.shell_preferences.commands().macros;
         entries.extend(command_palette::macro_entries(macros, |id| {
+            self.command_availability(id)
+        }));
+        let macros = self.project_macros.macros();
+        entries.extend(command_palette::project_macro_entries(macros, |id| {
             self.command_availability(id)
         }));
         if let Some(pages) = self.project_pages.as_ref().filter(|_| project_open) {
@@ -10870,6 +10979,12 @@ impl eframe::App for App {
         for (id, table) in self.trace_presets.take_shared_changes() {
             let result = self.project.stage_trace_preset(&id, table);
             self.trace_presets.shared_accepted(result);
+        }
+        self.project_macros
+            .follow(self.project.open_project(), self.project.macros());
+        for (id, table) in self.project_macros.take_changes() {
+            let result = self.project.stage_macro(&id, table);
+            self.project_macros.accepted(result);
         }
         self.project.follow_symbol_favorites();
         self.canopen.follow_favorites(self.project.open_project());
@@ -13470,6 +13585,56 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_of_the_project_runs_with_the_same_checks_and_can_be_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("canexus.toml");
+        std::fs::write(&manifest, "schema_version = 1\n[project]\nname = 'Bench'\n").unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let mut app = app_with_macro(&["measurement.start"]);
+        let files = [
+            ("a", "schema_version = 1\nid = 'a'\nname = 'Discard'\nsteps = [{ run = 'measurement.discard' }]"),
+            ("b", "schema_version = 1\nid = 'b'\nname = 'Run'\nsteps = [{ wait_ms = 60000 }]"),
+            ("c", "schema_version = 1\nid = 'c'\nname = 'Unreadable'"),
+        ];
+        app.project_macros.follow(Some(&project), files.into_iter());
+        let palette = |app: &App| -> Vec<_> {
+            let entries = app.palette_entries();
+            let macros = entries
+                .iter()
+                .filter(|entry| entry.category == command_palette::Category::Macros);
+            macros.map(|entry| entry.label.clone()).collect()
+        };
+        assert_eq!(
+            palette(&app),
+            ["Stop macro", "Run", "Discard (project)", "Run (project)"]
+        );
+
+        app.execute_command(CommandId::ProjectMacro(1));
+        assert!(app.running_macro.is_none());
+        let refused = "Discard: No command measurement.discard for macros in this version";
+        assert_eq!(app.layout_message.as_deref(), Some(refused));
+        app.execute_command(CommandId::ProjectMacro(0));
+        assert!(app.running_macro.is_none());
+        app.execute_command(CommandId::ProjectMacro(2));
+        assert!(app.running_macro.is_some());
+        for id in [CommandId::Macro(0), CommandId::ProjectMacro(2)] {
+            assert_eq!(
+                app.command_availability(id),
+                Some("Another macro is running.")
+            );
+        }
+        app.execute_command(CommandId::StopMacro);
+
+        // The own macro of the same name stays as it is.
+        let mut own = app.shell_preferences.commands().macros.clone();
+        let item = app.project_macros.get(2).unwrap();
+        macros::editor::Editor::default().add_copy(&mut own, item);
+        assert_eq!(own[1].name, "Run 2");
+        assert_eq!((&own[1].steps, own[1].keys), (&item.steps, None));
+        assert_eq!(macros::validate(&own), Ok(()));
+    }
+
+    #[test]
     fn a_stop_by_the_user_also_ends_the_macro() {
         for stop in [CommandId::StopCapture, CommandId::StopMacro] {
             let mut app = app_with_macro(&["measurement.start", "60000", "measurement.start"]);
@@ -15870,11 +16035,11 @@ mod tests {
         snapshot.query[0] = Some(stats(false));
         let rows = trace.rows(&snapshot).unwrap();
         assert_eq!(rows[0].previous, Some(&older));
-        assert!(trace_change::row_change(&[], &rows[0]).is_changed());
+        assert!(trace_change::row_change(&[], None, &rows[0]).is_changed());
         snapshot.query[0] = Some(stats(true));
         let rows = trace.rows(&snapshot).unwrap();
         assert!(matches!(
-            trace_change::row_change(&[], &rows[0]),
+            trace_change::row_change(&[], None, &rows[0]),
             trace_change::Change::Unknown(_)
         ));
     }
@@ -15923,7 +16088,7 @@ mod tests {
         assert!(with_unknown.len() > 1);
         assert!(with_unknown.iter().all(|row| {
             !matches!(
-                trace_change::row_change(&dbc, row),
+                trace_change::row_change(&dbc, None, row),
                 trace_change::Change::Unchanged
             )
         }));

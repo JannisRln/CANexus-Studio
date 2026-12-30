@@ -1,12 +1,28 @@
 # Implementation status
 
+## DEV-025 — Macros of the project (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `fc011067`; PR #682. Owned scope: object kind `macros` in `canexus-project`; Studio `macros/shared.rs` (new), Tools > Macros in `main.rs`, `command_palette.rs`. REQ-CMD-005, REQ-CMD-001 (partial), DEV-DEC-171.
+- Added: a macro can be [shared with the project](DEV-025-application-shell.md#macros-of-the-project-2026-12-30), one file each and without its key.
+- Fixed: opening an interrupted recording could fail with "file not found" when its file of XCP contexts was deleted at that moment. This was the failed `rust (windows-latest)` check on main `2a0b3c76`; `a_file_that_is_deleted_meanwhile_holds_no_contexts` reproduces it on Linux.
+- Evidence (Linux, local): Clippy; 3830 workspace tests passed, 86 ignored; seven X11 workflow tests of the desktop job with a release build before the fix above, the one for the project start with a debug build after it, since its list of project folders had to be extended. In the running app (Xvfb, dark, demo project): a shared macro run, shared, saved, deleted and copied; one that cannot be read shown disabled. Not checked: native Windows use.
+- Remaining: keys and macros for plugin commands and pages.
+
+## DEV-025 — Comparisons in the Trace for messages of several frames (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `fc011067`; PR #682. Owned scope: `trace_change.rs`, `trace_change_marks.rs`, `j1939_transport.rs` (message before a transfer), expanded signals in `trace_signals.rs`. REQ-TRACE-055, REQ-TRACE-069 (partial).
+- Fixed: the column Change, "Changed only" and the highlighting compared the last packet of a J1939 message with the packet before it, so they always showed a change. They now [compare the whole message with the one before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
+- Added: the expanded signals of such a message show the previous value and the difference. The column "vs Reference" compares whole J1939 messages and whole diagnostic requests.
+- Evidence (Linux, local): the same test run. In the running app (Xvfb, dark, a short recording): the reference column and the expanded signals for a J1939 torque of 200 and then 250 Nm. Not checked: native Windows use, a measurement with hardware.
+- Remaining for REQ-TRACE-055: ISO-TP other than UDS; detached windows and Windows by hand. For REQ-TRACE-069: the colored bytes of the Data column still compare single frames.
+
 ## DEV-025 — Frame Difference for whole messages (2026-12-29)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2a0b3c76`; PR #681. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2a0b3c76`; PR #681, merged as `fc011067` with 7 of 7 checks passed on `25f43cbc`. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
 - Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) compares whole J1939 transfers and whole diagnostic requests with their answers.
 - Fixed: in a Trace with few rows the horizontal scroll bar lay on the last row and took its clicks. It now has its own space below the rows.
 - Evidence (Linux, local): Clippy; 3824 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, two short recordings): a changed value in the last packet of a J1939 broadcast, seen from the first packets; two reads of a software version with an answer in several frames; the last row of the Trace selected with one click. Not checked: native Windows use, a measurement with hardware.
-- Remaining for REQ-TRACE-055: the column "vs Reference" compares single frames; ISO-TP other than UDS; detached windows and Windows by hand.
+- Remaining for REQ-TRACE-055: see the entry above.
 
 ## DEV-029 — Merge driver for Git (2026-12-29)
 
@@ -109,7 +125,7 @@
 - Added: [macros](DEV-025-application-shell.md#macros-2026-12-29) run commands one after the other with waiting times, for example start, wait, record, stop. They start from Tools > Macros, from the palette or by key, can be stopped, and log each step.
 - Changed: Ctrl+S, Ctrl+N and Ctrl+O also work in floating windows and say why if they have no effect. Ctrl+S no longer saves behind an open dialog.
 - Evidence (Linux, local): Clippy; 3743 workspace tests passed, 86 ignored. In the running app (Xvfb): dark and light, assign, reserved and used key, take over, start and stop a measurement and start a recording by key, saved in the local settings; every allowed key was entered once, which showed that F6 and Ctrl+Q belong to the UI library. A macro that starts a capture and a recording of the demo vehicle, by key, ended by Stop macro and by Stop capture. Not checked: native Windows use, other keyboard layouts.
-- Remaining: keys and macros for plugin commands and pages, shared presets.
+- Remaining: keys and macros for plugin commands and pages. Shared macros came later (see above).
 
 ## DEV-032 — Message timing over the last seconds (2026-12-29)
 

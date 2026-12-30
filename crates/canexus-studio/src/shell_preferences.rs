@@ -495,6 +495,16 @@ impl ShellPreferences {
         }
     }
 
+    /// Opens the settings with a copy of a macro, to be applied there.
+    pub(crate) fn copy_macro(&mut self, item: &macros::Macro) {
+        self.open_macros();
+        if let Some(draft) = &mut self.settings {
+            draft
+                .macros
+                .add_copy(&mut draft.value.commands.macros, item);
+        }
+    }
+
     /// Apply only a valid draft based on the current committed preferences.
     fn apply_settings(&mut self, ctx: &egui::Context) {
         let Some(draft) = self.settings.as_mut() else {

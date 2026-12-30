@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::{
     dbc_library::DbcSlot,
+    j1939_transport::TransferLog,
     trace_change::row_change,
     trace_projection::{MessageIdentity, TraceRow},
 };
@@ -36,6 +37,7 @@ impl ChangeMarks {
     pub(crate) fn observe(
         &mut self,
         slots: &[DbcSlot],
+        transfers: Option<&TransferLog>,
         rows: &[TraceRow<'_>],
         live: bool,
         now: f64,
@@ -48,8 +50,10 @@ impl ChangeMarks {
                     let newer = sequence > mark.sequence;
                     *mark = Mark {
                         sequence,
-                        changed_at: (live && newer && row_change(slots, row).is_changed())
-                            .then_some(now),
+                        changed_at: (live
+                            && newer
+                            && row_change(slots, transfers, row).is_changed())
+                        .then_some(now),
                     };
                 }
                 None => {
@@ -128,7 +132,7 @@ mod tests {
         let mut marks = ChangeMarks::default();
         let first = [with_byte(1, 1)];
         let rows = project_rows(&first, TraceMode::Fixed);
-        marks.observe(&[], &rows, true, 10.0);
+        marks.observe(&[], None, &rows, true, 10.0);
         assert!(
             !marks.highlighted(&rows[0], 10.0, 750),
             "first sight never flashes"
@@ -137,7 +141,7 @@ mod tests {
         // A newer, changed frame at the live page starts the highlight.
         let changed = [with_byte(1, 1), with_byte(2, 2)];
         let rows = project_rows(&changed, TraceMode::Fixed);
-        marks.observe(&[], &rows, true, 20.0);
+        marks.observe(&[], None, &rows, true, 20.0);
         assert!(marks.highlighted(&rows[0], 20.0, 750));
         assert!(marks.highlighted(&rows[0], 20.7, 750));
         assert!(!marks.highlighted(&rows[0], 20.8, 750), "finite duration");
@@ -145,25 +149,25 @@ mod tests {
         let remaining = marks.next_expiry(20.5, 750).unwrap();
         assert!((remaining - 0.25).abs() < 1e-9, "{remaining}");
         // Drawing the same frame again does not restart it.
-        marks.observe(&[], &rows, true, 30.0);
+        marks.observe(&[], None, &rows, true, 30.0);
         assert!(!marks.highlighted(&rows[0], 30.0, 750));
         assert_eq!(marks.next_expiry(30.0, 750), None);
 
         // An unchanged repeat does not flash.
         let same = [with_byte(2, 2), with_byte(3, 2)];
         let rows = project_rows(&same, TraceMode::Fixed);
-        marks.observe(&[], &rows, true, 40.0);
+        marks.observe(&[], None, &rows, true, 40.0);
         assert!(!marks.highlighted(&rows[0], 40.0, 750));
 
         // Paging back (older frame) or a frame arriving while not live does
         // not flash either.
         let older = [with_byte(1, 1), with_byte(2, 2)];
         let rows = project_rows(&older, TraceMode::Fixed);
-        marks.observe(&[], &rows, true, 50.0);
+        marks.observe(&[], None, &rows, true, 50.0);
         assert!(!marks.highlighted(&rows[0], 50.0, 750));
         let later = [with_byte(3, 2), with_byte(4, 9)];
         let rows = project_rows(&later, TraceMode::Fixed);
-        marks.observe(&[], &rows, false, 60.0);
+        marks.observe(&[], None, &rows, false, 60.0);
         assert!(!marks.highlighted(&rows[0], 60.0, 750));
 
         marks.clear();
