@@ -1,0 +1,18 @@
+schema_version = 1
+id = "demo_ecu"
+name = "Engine ECU"
+catalog = "vehicle.odx-d"
+favorites = ["19", "22"]
+
+[transport]
+channel = "can1_powertrain"
+request_id = "7E0"
+response_id = "7E8"
+timeout_ms = 1000
+can_fd = false
+bit_rate_switch = false
+
+[requests]
+"Fault memory" = "19 02 FF"
+"Software version" = "22 F1 95"
+VIN = "22 F1 90"

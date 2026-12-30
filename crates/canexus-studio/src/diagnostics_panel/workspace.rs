@@ -6,12 +6,12 @@ pub(super) struct Workspace {
     pub(super) faults: bool,
     browse: bool,
     query: String,
-    favorites: Vec<Service>,
+    pub(super) favorites: Vec<Service>,
     snapshot: Option<u64>,
     mask: u8,
 }
 
-fn group(service: Service) -> &'static str {
+pub(super) fn group(service: Service) -> &'static str {
     match service {
         Service::SessionControl | Service::TesterPresent | Service::EcuReset => "Session & ECU",
         Service::ReadDid | Service::WriteDid => "Data identifiers",
@@ -41,7 +41,7 @@ fn snapshot_label(entry: &HistoryEntry) -> String {
 }
 
 impl DiagnosticsPanel {
-    fn prepare(&mut self, service: Service) {
+    pub(super) fn prepare(&mut self, service: Service) {
         self.workspace.faults = false;
         self.parameters.open = false;
         self.workspace.browse = false;

@@ -5,6 +5,7 @@
 
 mod odx;
 mod parameters;
+mod profiles;
 mod workspace;
 
 use canexus_core::uds::{DidAccess, ResetType, SessionType};
@@ -35,6 +36,7 @@ pub(crate) struct DiagnosticsPanel {
     controller: Diagnostics,
     workspace: workspace::Workspace,
     parameters: parameters::Browser,
+    profiles: profiles::Profiles,
     mode: Mode,
     form: FormState,
     raw: String,
@@ -65,6 +67,8 @@ impl DiagnosticsPanel {
     }
 
     fn show_contents(&mut self, ui: &mut egui::Ui, measurement: Live<'_>) {
+        self.parameters.poll(ui);
+        self.profile_navigation(ui, measurement.is_none());
         if measurement.is_some() {
             uds_live::target_switch(ui, &mut self.demo);
         }

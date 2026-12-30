@@ -103,6 +103,11 @@
 - Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
 - Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
 
+## DEV-039 / DEV-029 — Shared UDS profiles
+
+- In Progress. Codex, `feat/DEV-039-uds-project-profiles`, base `276e0ad`. REQ-DIAG-007/008/009, REQ-GIT-011–015. Project discovery and object validation, Studio project staging and Diagnostics UI. Uses existing project save and conflict handling. No automatic transmission or shared authorization.
+- [Usage and storage](DEV-039-uds-diagnostics-panel.md#shared-ecu-profiles). Linux during development: all 282 project tests passed, including relocation and parallel Git merges. Explicit staging, save and reopen, named-channel selection, ODX loading and passive narrow/wide rendering passed. Final workspace and native evidence tracked in PR. Physical ECU verification remains open.
+
 ## DEV-039 — Search UDS history
 
 - Codex, same branch and PR #676 on 098540d. REQ-DIAG-008/010: typed positive response decoding and exchange provenance in diagnostics_panel, synthetic ODX fixtures and documentation.

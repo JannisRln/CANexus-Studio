@@ -1192,8 +1192,12 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => {
-                self.diagnostics
-                    .show(ui, self.raw_snapshot, self.tx.as_ref());
+                self.diagnostics.show_project(
+                    ui,
+                    self.raw_snapshot,
+                    self.tx.as_ref(),
+                    self.project,
+                );
             }
             Panel::Canopen => self.canopen.show(
                 ui,

@@ -11,6 +11,8 @@ pub(super) struct Browser {
     pub(super) pending: Option<odx::Parameter>,
     pub(super) results: std::collections::BTreeMap<u64, Decoded>,
     picker: FilePicker,
+    pub(super) path: Option<std::path::PathBuf>,
+    opening: Option<std::path::PathBuf>,
     loading: Option<JoinHandle<Result<odx::Catalog, String>>>,
     catalog: odx::Catalog,
     error: Option<String>,
@@ -111,17 +113,77 @@ impl Browser {
     fn finish(&mut self, result: Result<odx::Catalog, String>) {
         match result {
             Ok(catalog) => {
+                self.path = self.opening.take();
                 self.catalog = catalog;
                 self.selected = None;
                 self.error = None;
                 self.search.clear();
                 self.filter();
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.opening = None;
+                self.error = Some(error);
+            }
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, service: Service, did: &str) -> Option<u16> {
+    pub(super) fn select_unique(&mut self, did: u16) {
+        let mut rows = self
+            .catalog
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.did == did);
+        let first = rows.next().map(|(i, _)| i);
+        self.selected = first.filter(|_| rows.next().is_none());
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub(super) fn use_profile(
+        &mut self,
+        path: Option<std::path::PathBuf>,
+        root: std::path::PathBuf,
+    ) {
+        self.opening = None;
+        self.finish(Ok(odx::Catalog::default()));
+        self.open = path.is_some();
+        if let Some(path) = path {
+            self.path = Some(path.clone());
+            self.start(path, Some(root));
+        }
+    }
+
+    fn start(&mut self, path: std::path::PathBuf, root: Option<std::path::PathBuf>) {
+        self.error = None;
+        self.opening = Some(path.clone());
+        self.loading =
+            match std::thread::Builder::new()
+                .name("odx-import".into())
+                .spawn(move || {
+                    if let Some(root) = root {
+                        let base = root.canonicalize().map_err(|e| e.to_string())?;
+                        let file = path
+                            .canonicalize()
+                            .map_err(|e| format!("{} · {e}", path.display()))?;
+                        if !file.starts_with(base) {
+                            return Err("Catalog is outside the project".into());
+                        }
+                        return odx::load(&file);
+                    }
+                    odx::load(&path)
+                }) {
+                Ok(job) => Some(job),
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    None
+                }
+            };
+    }
+
+    pub(super) fn poll(&mut self, ui: &mut egui::Ui) {
         if self.loading.as_ref().is_some_and(JoinHandle::is_finished) {
             let job = self.loading.take().expect("finished job");
             self.finish(
@@ -129,18 +191,15 @@ impl Browser {
                     .unwrap_or_else(|_| Err("Import worker stopped".into())),
             );
         }
+        if self.loading.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, service: Service, did: &str) -> Option<u16> {
         if let Some(path) = self.picker.ui(ui) {
-            self.error = None;
-            self.loading = match std::thread::Builder::new()
-                .name("odx-import".into())
-                .spawn(move || odx::load(&path))
-            {
-                Ok(job) => Some(job),
-                Err(e) => {
-                    self.error = Some(e.to_string());
-                    None
-                }
-            };
+            self.start(path, None);
         }
         if self.loading.is_some() {
             ui.ctx()
@@ -259,8 +318,8 @@ mod tests {
 
     #[test]
     fn search_and_failed_reload_keep_the_previous_catalog() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tests/vehicle.odx-d");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/demo-project/vehicle.odx-d");
         let mut browser = Browser::default();
         browser.finish(odx::load(&path));
         browser.search = "engine F190 vehicle".into();
@@ -280,8 +339,8 @@ mod tests {
         let ctx = egui::Context::default();
         design_system::legacy_host::configure_theme(&ctx);
         let mut panel = DiagnosticsPanel::default();
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tests/vehicle.odx-d");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/demo-project/vehicle.odx-d");
         panel.parameters.finish(odx::load(&path));
         panel.parameters.open = true;
         panel.form.did = "F195".into();
@@ -330,8 +389,8 @@ mod exchange_tests {
     #[test]
     fn results_remain_bound_to_original_exchange() {
         let mut panel = super::super::DiagnosticsPanel::default();
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tests/vehicle.odx-d");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/demo-project/vehicle.odx-d");
         panel.parameters.finish(odx::load(&path));
         panel.parameters.selected = Some(0);
         panel.send(None);
