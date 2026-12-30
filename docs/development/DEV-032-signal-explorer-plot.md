@@ -97,3 +97,11 @@ With a pinned cursor, the others follow the pinned time while the pointer is in 
 Not included: the measurement cursors A and B and the visible time range stay with their plot.
 
 Code: `ProjectGraphics::pointer` in `signals.rs`. Test: `plots_show_the_time_under_the_pointer_of_another_plot`.
+
+## Values at the cursor (2026-12-30)
+
+REQ-VIEW-007. Graphics shows the value of the last sample before the cursor; it never invents one between two samples. The hint of a value in the legend says how long before the cursor this sample is and when the next one comes.
+
+If another sample was due before the cursor, the signal has a warning sign: "No sample here: the value is 2.4 s older than the cursor". It uses the same limit as for stale values: the cycle time of the message where it is known. With a cursor, the warning no longer says whether values arrive now.
+
+Code: `AtCursor` in `plot.rs`. Test: `frame_for_demo_signals_has_bounded_traces_legend_and_cursor_readout`.

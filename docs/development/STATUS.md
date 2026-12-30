@@ -1,10 +1,12 @@
 # Implementation status
 
-## DEV-032 — One time under the pointer in all plots (2026-12-30)
+## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`. REQ-WORK-006 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`. REQ-WORK-006 (partial), REQ-VIEW-007.
 - Added: [all visible plots show the time under the pointer of one of them](DEV-032-signal-explorer-plot.md#one-time-in-all-plots-2026-12-30); the XY Plot marks its points of that time and gives the time of the point under the pointer.
-- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): the pointer in Graphics marks the points of an XY Plot beside it, and a point of the XY Plot moves the cursor and the values of Graphics. Not checked: plots in separate windows, native Windows use.
+- Changed: Graphics says [how old a value is at the cursor](DEV-032-signal-explorer-plot.md#values-at-the-cursor-2026-12-30) and warns where samples are missing. Before, the warning told only whether values arrive now.
+- Fixed: the time beside the cursor was cut at the right edge.
+- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): the pointer in Graphics marks the points of an XY Plot beside it, and a point of the XY Plot moves the cursor and the values of Graphics; a cursor inside and behind the data. Not checked: plots in separate windows, native Windows use.
 - Remaining for REQ-WORK-006: the measurement cursors A and B in several plots.
 
 ## DEV-032 — XY Plot, bars and thresholds in the Numeric Display (2026-12-30)

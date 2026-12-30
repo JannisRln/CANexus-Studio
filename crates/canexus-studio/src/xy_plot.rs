@@ -510,7 +510,7 @@ fn toolbar(ui: &mut egui::Ui, state: &mut XyState, time: &mut PlotState, actions
     });
 }
 
-fn time_text(seconds: f64) -> String {
+pub(crate) fn time_text(seconds: f64) -> String {
     if seconds < 1.0 {
         format!("{} ms", format_value((seconds * 1e5).round() / 1e2))
     } else {
