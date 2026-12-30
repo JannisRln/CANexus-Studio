@@ -4571,7 +4571,7 @@ fn column_filter_controls(
     }
     if mode == TraceMode::Chronological {
         ds::checkbox(ui, &mut controls.related, "Related frames").on_hover_text(
-            "Also list the other frames of a J1939 message or a diagnostic request with its answer when one of them matches, muted. Frames a Stop rule leaves out stay out.",
+            "Also list the other frames of a J1939 message, a diagnostic request, an XCP command or an SDO access with its answers when one of them matches, muted. Frames a Stop rule leaves out stay out.",
         );
     }
     ui.weak(if whole_history {

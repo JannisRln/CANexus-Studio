@@ -6,7 +6,7 @@
 - Added: [commands to show a page](DEV-025-application-shell.md#commands-for-pages-2026-12-30), for keys and macros.
 - Added: [Related frames](DEV-008-global-trace-query.md#related-frames-2026-12-29) also keeps an XCP command with its answers and all frames of an SDO access together.
 - Fixed: the Data column of the Trace colored the bytes of a J1939 data packet as changed because it compared them with the packet before. It now [compares the same place in the message before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
-- Evidence (Linux, local): Clippy; 3832 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): F5 as the key of Next page; two J1939 broadcasts of a short recording that differ in one byte, in the fixed and the chronological Trace. Not checked: native Windows use, a measurement with hardware.
+- Evidence (Linux, local): Clippy; 3835 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): F5 as the key of Next page; two J1939 broadcasts of a short recording that differ in one byte, in the fixed and the chronological Trace; a data filter on the last segment of an SDO read brings the whole access. Related XCP frames only by the unit test. Not checked: native Windows use, a measurement with hardware.
 - Remaining: keys and macros for plugin commands, once the plugin interface is stable. For REQ-TRACE-069: the colored bytes of ISO-TP frames still compare single frames.
 
 ## DEV-025 — Macros of the project (2026-12-30)
