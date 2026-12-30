@@ -1,8 +1,16 @@
 # Implementation status
 
+## DEV-032 — XY Plot, bars and thresholds in the Numeric Display (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `b92cc9c8`; PR #684. Owned scope: `xy_plot.rs`, `value_scale.rs`, `value_table.rs`; their settings in `plot.rs`, `signals.rs` and `project_pages/contracts.rs`; the widget kind `builtin.xy`. REQ-VIEW-002, REQ-VIEW-004.
+- Added: the widget [XY Plot](DEV-032-signal-explorer-plot.md#xy-plot-2026-12-30), which says how samples of different times are combined and draws nothing across clocks ([DEV-DEC-172](DECISIONS.md)).
+- Added: [bars with a scale and thresholds](DEV-032-signal-explorer-plot.md#bars-and-thresholds-in-the-numeric-display-2026-12-30) in the Numeric Display.
+- Evidence (Linux, local): Clippy; 3847 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, virtual vehicle): bars of eight signals in a wide and a narrow table, a scale typed in the dialog and saved with the project; five signals over the vehicle speed, another X axis, zoom, the values of a point and the way to its frame. Not checked: light theme, native Windows use, a measurement with hardware.
+- Remaining: cursors shared between the XY Plot and Graphics.
+
 ## DEV-025/008 — Commands for pages, changed bytes of J1939 packets, related XCP and SDO frames (2026-12-30)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d192308f`; PR #683. Owned scope: page commands in `main.rs`, `command_palette.rs`, `project_pages.rs`; `trace_style.rs`, `changed_bytes` in `j1939_transport.rs`; `trace_related.rs`, `xcp_commands.rs`, `observer.rs` in `canexus-plugin-canopen`. REQ-CMD-001 (partial), REQ-TRACE-052 (partial), REQ-TRACE-069 (partial).
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `d192308f`; PR #683, merged as `b92cc9c8` with 8 of 8 checks passed on `b0023c36`. Owned scope: page commands in `main.rs`, `command_palette.rs`, `project_pages.rs`; `trace_style.rs`, `changed_bytes` in `j1939_transport.rs`; `trace_related.rs`, `xcp_commands.rs`, `observer.rs` in `canexus-plugin-canopen`. REQ-CMD-001 (partial), REQ-TRACE-052 (partial), REQ-TRACE-069 (partial).
 - Added: [commands to show a page](DEV-025-application-shell.md#commands-for-pages-2026-12-30), for keys and macros.
 - Added: [Related frames](DEV-008-global-trace-query.md#related-frames-2026-12-29) also keeps an XCP command with its answers and all frames of an SDO access together.
 - Fixed: the Data column of the Trace colored the bytes of a J1939 data packet as changed because it compared them with the packet before. It now [compares the same place in the message before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).

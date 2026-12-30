@@ -142,7 +142,10 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
     });
     let changes = vec![
         set("lanes", json!("lanes")),
-        set("bindings.0.display", json!({"hidden": true})),
+        set(
+            "bindings.0.display",
+            json!({"hidden": true, "scale": {"from": 0.0, "to": 9.0, "warning_above": 7.0}}),
+        ),
         set("bindings.2.display", json!({"y_range": [0.0, 5.0]})),
         remove("bindings", "d", json!({"signal": "d"})),
         add("bindings", "e", signal(5, "e")),
@@ -151,7 +154,18 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
         set("legend", json!("right")),
         set("legend_columns", json!(["mean"])),
         set("overview", json!(false)),
+        set("bars", json!(true)),
     ];
+    (base, changes)
+}
+
+fn xy() -> (Value, Vec<(String, Apply)>) {
+    let (base, mut changes) = plot();
+    changes.extend([
+        set("xy_max_gap_ms", json!(50)),
+        set("xy_pairing", json!("hold")),
+        set("xy_line", json!(false)),
+    ]);
     (base, changes)
 }
 
@@ -296,6 +310,8 @@ fn changes_of_the_built_in_widgets_merge() {
         let ((base, changes), limit) = match entry.kind {
             "builtin.trace" => (json(trace()), 2),
             "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration" => (json(plot()), 3),
+            // Both rules for the pairs of an XY Plot are one decision.
+            XY_KIND => (json(xy()), 4),
             "builtin.canopen" => (json(canopen()), 2),
             NETWORK_KIND | DIAGNOSTICS_KIND => (json(j1939()), 1),
             // Periodic reading and the input of the rows both follow the row axis.

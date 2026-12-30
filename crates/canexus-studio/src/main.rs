@@ -112,6 +112,7 @@ mod trigger_panel;
 mod tx_service;
 mod uds_live;
 use canexus_plugin_uds::capture as uds_capture;
+mod value_scale;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;
@@ -123,6 +124,7 @@ mod xcp_commands;
 mod xcp_fixture;
 mod xcp_names;
 mod xcp_symbols;
+mod xy_plot;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{

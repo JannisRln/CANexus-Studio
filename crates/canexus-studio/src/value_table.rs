@@ -6,6 +6,8 @@
 
 mod sets;
 
+use std::collections::HashMap;
+
 use canexus_core::{
     dbc::import::DbcValueEntry,
     event::RawEventId,
@@ -38,6 +40,7 @@ use crate::{
     signal_store::{Freshness, SignalHub, StoreState},
     signals::{add_signal_button, DisplayKind},
     toolbar_icons::{compact_icon, compact_icon_width, icon_button, ToolbarIcon},
+    value_scale::{self, declared, Step, ValueScale},
 };
 
 use sets::{Compared, Sets};
@@ -57,6 +60,8 @@ pub(crate) struct NumericRow {
     /// The labels, only in a Calibration Table; see [`add_texts`].
     texts: Vec<DbcValueEntry>,
     pub(crate) unit: String,
+    /// The value for a bar and thresholds, if it is a usable number.
+    number: Option<f64>,
     pub(crate) raw: String,
     /// Exact target value, for writing.
     exact: Option<RawValue>,
@@ -151,6 +156,7 @@ pub(crate) fn numeric_rows(
                 named: !series.meta.labels.is_empty(),
                 texts: Vec::new(),
                 unit: unit.to_owned(),
+                number: sample.filter(|_| valid).map(|sample| sample.value()),
                 raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
                 exact: sample
                     .filter(|_| valid)
@@ -172,6 +178,7 @@ pub(crate) fn numeric_rows(
                 named: !meta.labels.is_empty(),
                 texts: Vec::new(),
                 unit: unit.to_owned(),
+                number: None,
                 raw: String::new(),
                 exact: None,
                 freshness: if available {
@@ -235,6 +242,18 @@ struct Actions {
     removed: Vec<SignalKey>,
     inspect: Option<RawEventId>,
     dragged: Option<SignalKey>,
+    /// Signal whose scale the user wants to change, and its name.
+    scale: Option<(SignalKey, String)>,
+}
+
+/// How a Numeric Display shows its values.
+pub(crate) struct Look {
+    pub(crate) precision: Option<usize>,
+    pub(crate) bars: bool,
+    /// Signals with a scale of their own.
+    pub(crate) scales: HashMap<SignalKey, ValueScale>,
+    /// Scale the user changed; `None` in it removes the own one.
+    pub(crate) changed: Option<(SignalKey, Option<ValueScale>)>,
 }
 
 /// Width of the button that opens the texts, without room for one.
@@ -277,6 +296,8 @@ struct Columns {
     value: f32,
     /// Heartbeat beside the value; 0 where the State column shows it.
     beat: f32,
+    /// Bar of the value; hidden (0) unless asked for.
+    bar: f32,
     /// Hidden (0) without any unit or when the table is narrow; the value
     /// then has its unit.
     unit: f32,
@@ -317,6 +338,7 @@ impl Columns {
             name: 0.0,
             value: 90.0,
             beat: if calibration { heartbeat::SIZE.x } else { 0.0 },
+            bar: 0.0,
             unit: if wide && units { 48.0 } else { 0.0 },
             raw: if !calibration && width >= 680.0 {
                 150.0
@@ -392,6 +414,17 @@ impl Columns {
         self.name -= more;
     }
 
+    /// Makes room for the bars, at the cost of the name and the state.
+    fn add_bar(&mut self, ui: &egui::Ui) {
+        let gap = ui.spacing().item_spacing.x;
+        self.bar = (self.name * 0.5).clamp(48.0, 240.0);
+        let name = self.name - self.bar - gap;
+        self.name = name.max(60.0);
+        // In a narrow table the text of the state is cut, its hint has it all.
+        let missing = (self.name - name).min(self.state - 66.0).max(0.0);
+        self.state -= missing;
+    }
+
     /// Makes room for choosing a text as new value, at the cost of the name.
     fn add_choice(&mut self) {
         if self.edit == 0.0 {
@@ -421,6 +454,7 @@ impl Columns {
                 (self.value, names[1], true),
                 (self.beat, "", false),
                 (self.physical, "Physical", true),
+                (self.bar, "Bar", false),
                 (self.unit, "Unit", false),
                 (self.set, "Set value", true),
                 (self.raw, "Raw", false),
@@ -450,14 +484,14 @@ pub(crate) fn show(
     keys: &[SignalKey],
     slots: &[DbcSlot],
     measuring: bool,
-    precision: &mut Option<usize>,
+    look: &mut Look,
     add: &mut bool,
     dragged: &mut Option<SignalKey>,
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
     let calibration = kind == DisplayKind::Calibration;
     design_system::native_scope(ui, |ui| {
         let (generation, mut rows) = hub.with_state(|state| {
-            let digits = precision.filter(|_| !calibration);
+            let digits = look.precision.filter(|_| !calibration);
             let mut rows = numeric_rows(state, keys, digits);
             if calibration {
                 add_texts(state, &mut rows);
@@ -490,7 +524,14 @@ pub(crate) fn show(
                     ui.data_mut(|data| data.insert_temp(limits_id, show_limits));
                 }
             } else {
-                precision_controls(ui, precision);
+                precision_controls(ui, &mut look.precision);
+                ui.separator();
+                if ds::toggle_button(ui, look.bars, "Bars", true)
+                    .on_hover_text("Show each value on its scale, with its thresholds")
+                    .clicked()
+                {
+                    look.bars = !look.bars;
+                }
             }
             let ecu_variables = rows.iter().any(|row| row.key.as_xcp().is_some());
             if calibration || ecu_variables {
@@ -546,6 +587,9 @@ pub(crate) fn show(
             if rows.iter().any(|row| !row.texts.is_empty()) {
                 columns.add_choice();
             }
+            if look.bars && !calibration {
+                columns.add_bar(ui);
+            }
             columns.header(ui, calibration);
             ui.separator();
             egui::ScrollArea::vertical()
@@ -573,6 +617,7 @@ pub(crate) fn show(
                                     slots,
                                     measuring,
                                     &columns,
+                                    (!calibration).then(|| look.scales.get(&row.key).copied()),
                                     sets.as_ref().map(|sets| Editor {
                                         id: editors[index],
                                         next: editors.get(index + 1).copied(),
@@ -588,6 +633,9 @@ pub(crate) fn show(
         if let Some(sets) = sets {
             sets.finish(ui);
         }
+        if !calibration {
+            scale_dialog(ui, look, slots, actions.scale.take());
+        }
         *dragged = actions.dragged;
         (
             actions.removed,
@@ -595,6 +643,37 @@ pub(crate) fn show(
         )
     })
     .inner
+}
+
+/// Shows the dialog for the scale of a signal, which `asked` opens.
+fn scale_dialog(
+    ui: &egui::Ui,
+    look: &mut Look,
+    slots: &[DbcSlot],
+    asked: Option<(SignalKey, String)>,
+) {
+    let id = ui.scope_id().with("scale-dialog");
+    if let Some((key, name)) = asked {
+        let own = look.scales.get(&key).copied();
+        let dialog = value_scale::Dialog::new(key.clone(), name, own, declared(&key, slots));
+        ui.data_mut(|data| data.insert_temp(id, dialog));
+    }
+    let Some(mut dialog) = ui.data(|data| data.get_temp::<value_scale::Dialog>(id)) else {
+        return;
+    };
+    match dialog.show(ui.ctx()) {
+        Step::Open => {
+            ui.data_mut(|data| data.insert_temp(id, dialog));
+            return;
+        }
+        Step::Closed => {}
+        Step::Changed(scale) => {
+            // Nobody sets a scale without wanting to see it.
+            look.bars |= scale.is_some();
+            look.changed = Some((dialog.key, scale));
+        }
+    }
+    ui.data_mut(|data| data.remove::<value_scale::Dialog>(id));
 }
 
 fn precision_controls(ui: &mut egui::Ui, precision: &mut Option<usize>) {
@@ -829,6 +908,15 @@ fn row_menu(
         }
         measurement_lists::add_menu(ui, ecu.as_str(), key.symbol());
     }
+    if entry.is_none()
+        && ui
+            .add(icon_button(ToolbarIcon::Gauge, "Scale and thresholds…"))
+            .on_hover_text("Range of the bar, and values that give a warning or an error")
+            .clicked()
+    {
+        actions.scale = Some((row.key.clone(), row.name.clone()));
+        ui.close();
+    }
     if ui
         .add_enabled(row.valid, icon_button(ToolbarIcon::Copy, "Copy value"))
         .clicked()
@@ -865,13 +953,16 @@ struct Editor<'a> {
     set: Option<&'a Compared>,
 }
 
-/// `editor` is set in a Calibration Table.
+/// `editor` is set in a Calibration Table, `scale` in a Numeric Display: the
+/// one the signal has of its own.
+#[allow(clippy::too_many_arguments)]
 fn show_row(
     ui: &mut egui::Ui,
     row: &NumericRow,
     slots: &[DbcSlot],
     measuring: bool,
     columns: &Columns,
+    scale: Option<Option<ValueScale>>,
     editor: Option<Editor<'_>>,
     actions: &mut Actions,
 ) {
@@ -913,6 +1004,12 @@ fn show_row(
         .and_then(|entry| calibration_state(entry, row))
         .unwrap_or_else(|| (measured, measured_text.clone()));
     let written = state.0 == StatusKind::Success;
+    let current = row.valid && row.freshness == Freshness::Fresh;
+    let passed = scale
+        .flatten()
+        .zip(row.number)
+        .filter(|_| current)
+        .and_then(|(scale, value)| scale.passed(value));
     ui.horizontal(|ui| {
         cell(ui, columns.name, false, |ui| {
             let name = ui
@@ -948,6 +1045,8 @@ fn show_row(
                 styled = mono(&shown).weak();
             } else if changed.is_some() {
                 styled = styled.color(StatusKind::Info.foreground(ui.visuals()));
+            } else if let Some((kind, _)) = &passed {
+                styled = styled.color(kind.foreground(ui.visuals()));
             }
             let mut hover = shown;
             if let Some((physical, _)) = &physical {
@@ -971,6 +1070,20 @@ fn show_row(
                         styled = styled.weak();
                     }
                     text(ui, styled).on_hover_text(format!("{value}\n{hover}"));
+                }
+            });
+        }
+        if columns.bar > 0.0 {
+            cell(ui, columns.bar, false, |ui| {
+                match scale.flatten().or_else(|| declared(&row.key, slots)) {
+                    Some(scale) => {
+                        value_scale::bar(ui, columns.bar, scale, row.number, current, &row.unit);
+                    }
+                    None => {
+                        text(ui, egui::RichText::new("–").weak()).on_hover_text(
+                            "Neither the database nor the project has a range for this signal. Set one with Scale and thresholds in its menu.",
+                        );
+                    }
                 }
             });
         }
@@ -1011,8 +1124,11 @@ fn show_row(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     beat(ui, row, state.0, measuring, &state.1);
                 }
-                if !state.1.is_empty() {
-                    state_label(ui, &state, written);
+                // The value arrives, but is where it should not be.
+                let shown = passed.as_ref().filter(|_| state.0 == StatusKind::Neutral);
+                let shown = shown.unwrap_or(&state);
+                if !shown.1.is_empty() {
+                    state_label(ui, shown, written);
                 }
             });
         }
@@ -1574,6 +1690,7 @@ mod tests {
             named: false,
             texts: Vec::new(),
             unit: String::new(),
+            number: Some(1.0),
             raw: "1".into(),
             exact: Some(RawValue::Unsigned(1)),
             freshness: Freshness::Fresh,
