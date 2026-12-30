@@ -5,7 +5,7 @@
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: page commands in `main.rs`, `command_palette.rs`, `project_pages.rs`; `trace_style.rs`, `changed_bytes` in `j1939_transport.rs`. REQ-CMD-001 (partial), REQ-TRACE-069 (partial).
 - Added: [commands to show a page](DEV-025-application-shell.md#commands-for-pages-2026-12-30), for keys and macros.
 - Fixed: the Data column of the Trace colored the bytes of a J1939 data packet as changed because it compared them with the packet before. It now [compares the same place in the message before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
-- Evidence (Linux, local): Clippy; 3832 workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): F5 as the key of Next page; two J1939 broadcasts of a short recording that differ in one byte, in the fixed and the chronological Trace. Not checked: native Windows use, a measurement with hardware.
+- Evidence (Linux, local): Clippy; 3832 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): F5 as the key of Next page; two J1939 broadcasts of a short recording that differ in one byte, in the fixed and the chronological Trace. Not checked: native Windows use, a measurement with hardware.
 - Remaining: keys and macros for plugin commands, once the plugin interface is stable. For REQ-TRACE-069: the colored bytes of ISO-TP frames still compare single frames.
 
 ## DEV-025 — Macros of the project (2026-12-30)
