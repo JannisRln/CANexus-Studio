@@ -228,3 +228,29 @@ The status buttons filter records in the chosen response locally. An empty
 filter result says nothing about other responses. **Inspect exchange** opens
 the matching console detail. Neither selecting an exchange nor filtering it
 changes the target, grants permission or sends a request.
+
+### Named reads from ODX-D and PDX (REQ-DIAG-008, partial)
+
+In **Console → Service form → ODX / PDX**, choose **Open ODX-D or PDX…**.
+Try [the synthetic VIN fixture](../../crates/canexus-studio/assets/tests/vehicle.odx-d)
+with **Demo ECU**. Search for `Engine F190`, select the parameter and check
+the preview `22 F1 90`. Send explicitly to read the demo VIN. A choice
+prepares a single read and leaves the target, raw draft, write DID, write
+data and permissions unchanged. The write DID starts blank. **Unload**
+removes the panel-local catalog. A failed replacement retains the previous
+catalog. There is no project persistence or automatic ECU association.
+
+The background loader scans UTF-8 ODX-D XML (.odx-d or .odx) and .odx-d
+members of a PDX ZIP in memory. It lists DIAG-SERVICE short names with a
+local REQUEST-REF and exactly two CODED-CONST parameters in wire order.
+These must be unsigned standard-length big-endian integers at byte positions
+0 and 1, with 8-bit SID 34 and a 16-bit DID. Numeric constants are decimal
+or explicitly 0x-prefixed. The browser shows the source, skipped service
+count and up to eight examples. Duplicate request IDs reject the document.
+
+Limits are 16 MiB per input and in total for expanded definitions, 512
+archive members, 250,000 XML nodes per document and 8,192 parameter rows.
+No extraction, DTD resolution, cross-document references, PDX index or
+variant inheritance processing, CDD import, physical response scaling or
+schema validation. Names describe candidate requests and do not establish
+ECU compatibility. The fixture exercises the supported subset only.

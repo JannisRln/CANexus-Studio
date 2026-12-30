@@ -43,6 +43,7 @@ fn snapshot_label(entry: &HistoryEntry) -> String {
 impl DiagnosticsPanel {
     fn prepare(&mut self, service: Service) {
         self.workspace.faults = false;
+        self.parameters.open = false;
         self.workspace.browse = false;
         self.mode = Mode::Form;
         self.form.service = service;
@@ -81,12 +82,18 @@ impl DiagnosticsPanel {
 
     pub(super) fn service_browser(&mut self, ui: &mut egui::Ui) {
         let current = self.form.service;
+        let open = &mut self.parameters.open;
         let favorite = self.workspace.favorites.contains(&current);
         components::toolbar_group(ui, |ui| {
             if components::toggle_button(ui, self.workspace.browse, "Browse services", true)
                 .clicked()
             {
                 self.workspace.browse = !self.workspace.browse;
+                *open = false;
+            }
+            if components::toggle_button(ui, *open, "ODX / PDX", true).clicked() {
+                *open = !*open;
+                self.workspace.browse = false;
             }
             if components::toggle_button(ui, favorite, "Favorite", true)
                 .on_hover_text("Pin this service in the browser until the panel closes")

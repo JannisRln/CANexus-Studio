@@ -3,6 +3,8 @@
 //! All state and logic live in the toolkit-independent
 //! [`crate::diagnostics`] module; this file only draws it.
 
+mod odx;
+mod parameters;
 mod workspace;
 
 use canexus_core::uds::{DidAccess, ResetType, SessionType};
@@ -32,6 +34,7 @@ enum Mode {
 pub(crate) struct DiagnosticsPanel {
     controller: Diagnostics,
     workspace: workspace::Workspace,
+    parameters: parameters::Browser,
     mode: Mode,
     form: FormState,
     raw: String,
@@ -307,6 +310,11 @@ impl DiagnosticsPanel {
             },
         );
         self.service_browser(ui);
+        if let Some(did) = self.parameters.show(ui, self.form.service, &self.form.did) {
+            self.form.service = Service::ReadDid;
+            self.form.did = format!("{did:04X}");
+            self.error = None;
+        }
         match self.form.service {
             Service::SessionControl => {
                 ui.horizontal_wrapped(|ui| {
@@ -353,7 +361,7 @@ impl DiagnosticsPanel {
                 });
             }
             Service::WriteDid => {
-                hex_field(ui, "DID (hex)", &mut self.form.did, Some(DID_TEXT_LIMIT));
+                hex_field(ui, "Write DID (hex)", &mut self.form.write_did, Some(6));
                 hex_field(ui, "Data (hex)", &mut self.form.data, None);
             }
             Service::ReadDtc => {

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ODX MODEL-VERSION="2.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <DIAG-LAYER-CONTAINER ID="Demo">
+    <SHORT-NAME>Demo</SHORT-NAME>
+    <BASE-VARIANTS>
+      <BASE-VARIANT ID="Demo.Engine">
+        <SHORT-NAME>Engine</SHORT-NAME>
+        <DIAG-COMMS>
+          <DIAG-SERVICE ID="Demo.Engine.ReadVIN">
+            <SHORT-NAME>ReadVehicleIdentificationNumber</SHORT-NAME>
+            <REQUEST-REF ID-REF="Demo.Engine.VIN_Request"/>
+          </DIAG-SERVICE>
+        </DIAG-COMMS>
+        <REQUESTS>
+          <REQUEST ID="Demo.Engine.VIN_Request">
+            <SHORT-NAME>VIN_Request</SHORT-NAME>
+            <PARAMS>
+              <PARAM xsi:type="CODED-CONST" SEMANTIC="SERVICE-ID">
+                <SHORT-NAME>SID</SHORT-NAME>
+                <BYTE-POSITION>0</BYTE-POSITION>
+                <DIAG-CODED-TYPE xsi:type="STANDARD-LENGTH-TYPE" BASE-DATA-TYPE="A_UINT32">
+                  <BIT-LENGTH>8</BIT-LENGTH>
+                </DIAG-CODED-TYPE>
+                <CODED-VALUE>34</CODED-VALUE>
+              </PARAM>
+              <PARAM xsi:type="CODED-CONST" SEMANTIC="ID">
+                <SHORT-NAME>DID</SHORT-NAME>
+                <BYTE-POSITION>1</BYTE-POSITION>
+                <DIAG-CODED-TYPE xsi:type="STANDARD-LENGTH-TYPE" BASE-DATA-TYPE="A_UINT32">
+                  <BIT-LENGTH>16</BIT-LENGTH>
+                </DIAG-CODED-TYPE>
+                <CODED-VALUE>61840</CODED-VALUE>
+              </PARAM>
+            </PARAMS>
+          </REQUEST>
+        </REQUESTS>
+      </BASE-VARIANT>
+    </BASE-VARIANTS>
+  </DIAG-LAYER-CONTAINER>
+</ODX>

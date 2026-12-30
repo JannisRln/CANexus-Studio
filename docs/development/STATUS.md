@@ -105,6 +105,9 @@
 
 ## DEV-039 — Search UDS history
 
+- Codex, same branch and PR #676, refreshed on a6fbee2. REQ-DIAG-008 partial: read-only ODX-D/PDX catalog for the Diagnostics panel, Studio manifest and lockfile, fixtures and tests.
+- Linux on the ODX increment: Studio binary tests (1752 passed, 25 ignored), both UDS mock capture tests run separately, Studio binary and tests Clippy with warnings denied, project-state and diff checks passed. Includes synthetic XML and generated PDX plus headless light/dark layouts. No vendor conformance or physical ECU evidence.
+
 - Follow-up on fd97990, same owner and branch. Diagnostics panel, service browser, fault snapshots and live session labels in uds_live.rs. REQ-DIAG-007. No transmission changes.
 - Local Linux follow-up: 52 tests matched by uds or diagnostics passed with the native mock adapter, including both capture cases and headless 320/1200 point panel rendering. Debug symbols stripped for disk space. Physical ECU and manual desktop checks remain open.
 
