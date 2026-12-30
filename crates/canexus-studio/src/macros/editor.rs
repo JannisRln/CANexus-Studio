@@ -113,6 +113,31 @@ fn steps(ui: &mut egui::Ui, steps: &mut Vec<Step>, entries: &[Entry]) {
 }
 
 impl Editor {
+    /// Adds a copy of a macro, under a free name and without a key, and shows
+    /// it.
+    pub(crate) fn add_copy(&mut self, macros: &mut Vec<Macro>, item: &Macro) {
+        let taken = |name: &str| {
+            let same = |other: &Macro| other.name.trim().to_lowercase() == name.to_lowercase();
+            macros.iter().any(same)
+        };
+        let base = item.name.trim();
+        let numbered = (2..).map(|number| {
+            let end = format!(" {number}");
+            let room = MAX_NAME_CHARS - end.chars().count();
+            base.chars().take(room).collect::<String>() + &end
+        });
+        let name = std::iter::once(base.to_owned())
+            .chain(numbered)
+            .find(|name| !taken(name))
+            .unwrap_or_default();
+        self.selected = macros.len();
+        macros.push(Macro {
+            name,
+            keys: None,
+            steps: item.steps.clone(),
+        });
+    }
+
     /// The editor; changes only `macros`.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, macros: &mut Vec<Macro>) {
         ui.heading("Macros");

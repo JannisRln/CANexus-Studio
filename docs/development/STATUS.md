@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-025 — Macros of the project (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: object kind `macros` in `canexus-project`; Studio `macros/shared.rs` (new), Tools > Macros in `main.rs`, `command_palette.rs`. REQ-CMD-005, REQ-CMD-001 (partial), DEV-DEC-171.
+- Added: a macro can be [shared with the project](DEV-025-application-shell.md#macros-of-the-project-2026-12-30), one file each and without its key.
+- Evidence (Linux, local): EVIDENCE2
+- Remaining: keys and macros for plugin commands and pages.
+
 ## DEV-025 — Comparisons in the Trace for messages of several frames (2026-12-30)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `trace_change.rs`, `trace_change_marks.rs`, `j1939_transport.rs` (message before a transfer), expanded signals in `trace_signals.rs`. REQ-TRACE-055, REQ-TRACE-069 (partial).
@@ -117,7 +124,7 @@
 - Added: [macros](DEV-025-application-shell.md#macros-2026-12-29) run commands one after the other with waiting times, for example start, wait, record, stop. They start from Tools > Macros, from the palette or by key, can be stopped, and log each step.
 - Changed: Ctrl+S, Ctrl+N and Ctrl+O also work in floating windows and say why if they have no effect. Ctrl+S no longer saves behind an open dialog.
 - Evidence (Linux, local): Clippy; 3743 workspace tests passed, 86 ignored. In the running app (Xvfb): dark and light, assign, reserved and used key, take over, start and stop a measurement and start a recording by key, saved in the local settings; every allowed key was entered once, which showed that F6 and Ctrl+Q belong to the UI library. A macro that starts a capture and a recording of the demo vehicle, by key, ended by Stop macro and by Stop capture. Not checked: native Windows use, other keyboard layouts.
-- Remaining: keys and macros for plugin commands and pages, shared presets.
+- Remaining: keys and macros for plugin commands and pages. Shared macros came later (see above).
 
 ## DEV-032 — Message timing over the last seconds (2026-12-29)
 

@@ -102,7 +102,7 @@ fn category(id: CommandId) -> Category {
         | CommandId::ShowBusStatistics
         | CommandId::ShowAccessAudit => Category::Panels,
         CommandId::OpenSetup(_) | CommandId::PluginManager => Category::Setup,
-        CommandId::StopMacro | CommandId::Macro(_) => Category::Macros,
+        CommandId::StopMacro | CommandId::Macro(_) | CommandId::ProjectMacro(_) => Category::Macros,
         CommandId::SystemDiagnostics | CommandId::About => Category::Help,
     }
 }
@@ -115,7 +115,7 @@ pub(crate) fn icon(id: CommandId) -> ToolbarIcon {
         | CommandId::StopAllTransmit
         | CommandId::StopRecording
         | CommandId::StopMacro => ToolbarIcon::Stop,
-        CommandId::Macro(_) => ToolbarIcon::Bolt,
+        CommandId::Macro(_) | CommandId::ProjectMacro(_) => ToolbarIcon::Bolt,
         CommandId::StartRecording => ToolbarIcon::Record,
         CommandId::OpenRecording => ToolbarIcon::Import,
         CommandId::OpenLastRecording => ToolbarIcon::Reveal,
@@ -169,6 +169,17 @@ pub(crate) fn command_entries(
         .collect()
 }
 
+fn macro_entry(id: CommandId, label: String, unavailable: Option<&'static str>) -> Entry {
+    Entry {
+        action: Action::Command(id),
+        category: category(id),
+        icon: icon(id),
+        label,
+        keywords: "macro sequence run".to_owned(),
+        unavailable,
+    }
+}
+
 /// The macros of the user, each as a command.
 pub(crate) fn macro_entries(
     macros: &[Macro],
@@ -177,13 +188,21 @@ pub(crate) fn macro_entries(
     (0..)
         .map(CommandId::Macro)
         .zip(macros)
-        .map(|(id, item)| Entry {
-            action: Action::Command(id),
-            category: category(id),
-            icon: icon(id),
-            label: item.name.clone(),
-            keywords: "macro sequence run".to_owned(),
-            unavailable: unavailable(id),
+        .map(|(id, item)| macro_entry(id, item.name.clone(), unavailable(id)))
+        .collect()
+}
+
+/// The macros of the open project that can be used.
+pub(crate) fn project_macro_entries(
+    macros: &[crate::macros::shared::Entry],
+    unavailable: impl Fn(CommandId) -> Option<&'static str>,
+) -> Vec<Entry> {
+    (0..)
+        .map(CommandId::ProjectMacro)
+        .zip(macros)
+        .filter_map(|(id, (_, item))| {
+            let label = format!("{} (project)", item.as_ref().ok()?.name);
+            Some(macro_entry(id, label, unavailable(id)))
         })
         .collect()
 }

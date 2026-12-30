@@ -24,6 +24,8 @@ use toml::{Table, Value};
 const MAX_FILES: usize = 1024;
 /// Most Trace presets of a project.
 pub const MAX_TRACE_PRESETS: usize = 64;
+/// Most macros of a project; each is a file of its own.
+pub const MAX_MACROS: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -118,6 +120,7 @@ impl Catalog {
         let mut triggers = 0;
         let mut computed = 0;
         let mut trace_presets = 0;
+        let mut macros = 0;
         let mut bytes = 0;
         for (id, file) in &self.0 {
             let path = Path::new(&file.root).join(format!("{}.toml", id.1));
@@ -165,6 +168,19 @@ impl Catalog {
                 let name = table.get("name").and_then(Value::as_str);
                 if name.is_none_or(|name| name.trim().is_empty()) {
                     return Err(bad("a Trace preset needs a name"));
+                }
+                continue;
+            }
+            if id.0 == Kind::Macros {
+                macros += 1;
+                if macros > MAX_MACROS {
+                    return Err(bad("too many macros"));
+                }
+                // The desktop reads the steps. A macro that it cannot use
+                // does not keep the project from opening.
+                let name = table.get("name").and_then(Value::as_str);
+                if name.is_none_or(|name| name.trim().is_empty()) {
+                    return Err(bad("a macro needs a name"));
                 }
                 continue;
             }

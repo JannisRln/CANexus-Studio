@@ -68,6 +68,26 @@ REQ-CMD-004, REQ-CMD-001 (partial); [DEV-DEC-154](DECISIONS.md). A macro runs co
 - The Write Console logs the start, every command with its step, skipped steps, the end and the reason for ending early (source "Macro").
 - Limits: 32 macros, 64 steps, one hour for one wait. Macros are local settings: `{"name": "Short recording", "steps": [{"run": "measurement.start"}, {"wait_ms": 3000}]}`.
 
-Not included: conditions and repetition (a [Python script](DEV-042-script-engine.md) or a [trigger](DEV-041-desktop-trigger-panel.md) does that), commands with arguments, plugin commands, shared macros in the project.
+Not included: conditions and repetition (a [Python script](DEV-042-script-engine.md) or a [trigger](DEV-041-desktop-trigger-panel.md) does that), commands with arguments, plugin commands.
 
 Code: `macros.rs`, `macros/editor.rs`, `advance_macro` in `main.rs`. Tests: `macros::tests`, `a_macro_has_a_key_like_a_command`, `a_macro_runs_commands_of_two_modules_in_order_and_logs_them`, `a_stop_by_the_user_also_ends_the_macro`, `a_macro_waits_behind_a_dialog_and_does_not_start_with_an_unknown_command`.
+
+### Macros of the project (2026-12-30)
+
+REQ-CMD-005; [DEV-DEC-171](DECISIONS.md). In Tools > Macros the arrow behind an own macro puts a copy into the project, or replaces the one of the project with the same name. The menu then lists **In the project** and **On this computer** separately. The command palette shows the macros of the project with "(project)".
+
+- A click starts the macro, with the same checks for every step as for an own one. Opening a project never starts one. The tooltip lists the steps.
+- A key is never shared. **Copy macro** opens the settings with an own copy, to change it or give it a key.
+- Like every change of the project, sharing and deleting are written with **Save Project**, also during a measurement, and undone by discarding the changes.
+- A macro that cannot be read stays in the menu with the reason and does not keep the project from opening. One with a command that this version does not have is refused before its first step.
+
+Each macro is one file, `canexus/macros/<id>.toml`, at most 64 per project. `[discovery]` can name other folders with the key `macros`. Example:
+
+```toml
+schema_version = 1
+id = "short-recording"
+name = "Short recording"
+steps = [{ run = "measurement.start" }, { wait_ms = 3000 }, { run = "measurement.stop" }]
+```
+
+Code: `macros/shared.rs`, `macro_menu` in `main.rs`. Tests: `macros::shared::tests`, `a_macro_of_the_project_runs_with_the_same_checks_and_can_be_copied`.
