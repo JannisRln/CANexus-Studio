@@ -1,11 +1,15 @@
 //! Panel-local parameter catalog. Selection prepares a read, never a send.
-use super::{components, egui, odx, ButtonKind, Service, StatusKind};
+use super::{
+    components, egui, odx, ButtonKind, Diagnostics, FormState, Mode, Outcome, Service, StatusKind,
+};
 use crate::file_picker::{FileFilter, FilePicker};
 use std::thread::JoinHandle;
 
 #[derive(Default)]
 pub(super) struct Browser {
     pub open: bool,
+    pub(super) pending: Option<odx::Parameter>,
+    pub(super) results: std::collections::BTreeMap<u64, Decoded>,
     picker: FilePicker,
     loading: Option<JoinHandle<Result<odx::Catalog, String>>>,
     catalog: odx::Catalog,
@@ -15,7 +19,79 @@ pub(super) struct Browser {
     matches: Vec<usize>,
 }
 
+pub(super) struct Decoded {
+    title: String,
+    values: Result<Vec<String>, &'static str>,
+}
+
 impl Browser {
+    pub(super) fn binding(&self, mode: Mode, form: &FormState) -> Option<odx::Parameter> {
+        let row = self.catalog.rows.get(self.selected?)?;
+        (mode == Mode::Form
+            && form.service == Service::ReadDid
+            && form.did.eq_ignore_ascii_case(&format!("{:04X}", row.did)))
+        .then(|| row.clone())
+    }
+
+    pub(super) fn complete(&mut self, number: u64, controller: &Diagnostics) {
+        let parameter = self.pending.take();
+        self.record(number, parameter, controller);
+    }
+
+    pub(super) fn record(
+        &mut self,
+        number: u64,
+        parameter: Option<odx::Parameter>,
+        controller: &Diagnostics,
+    ) {
+        let Some(row) = parameter else {
+            return;
+        };
+        let history = controller.history();
+        let Some(entry) = history.iter().find(|e| e.number == number) else {
+            return;
+        };
+        let [hi, lo] = row.did.to_be_bytes();
+        if !matches!(entry.outcome, Outcome::Positive(_)) || entry.request_bytes != [0x22, hi, lo] {
+            return;
+        }
+        let values = entry
+            .response_bytes
+            .strip_prefix(&[0x62, hi, lo])
+            .ok_or("Response does not echo the requested DID")
+            .and_then(|data| row.layout.and_then(|layout| layout.decode(data)));
+        self.results
+            .retain(|n, _| history.front().is_some_and(|e| *n >= e.number));
+        self.results.insert(
+            number,
+            Decoded {
+                title: format!("{} · {}", row.name, row.source),
+                values,
+            },
+        );
+    }
+
+    pub(super) fn result(&self, ui: &mut egui::Ui, number: u64) {
+        let Some(decoded) = self.results.get(&number) else {
+            return;
+        };
+        ui.strong(&decoded.title);
+        match &decoded.values {
+            Ok(values) => {
+                for line in values {
+                    ui.monospace(line);
+                }
+            }
+            Err(reason) => {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!("ODX · raw response only · {reason}"),
+                );
+            }
+        }
+    }
+
     fn filter(&mut self) {
         let term = self.search.trim().to_lowercase();
         self.matches = self
@@ -79,6 +155,9 @@ impl Browser {
                     && did.eq_ignore_ascii_case(&format!("{:04X}", row.did))
                 {
                     ui.label(format!("{} · {}", row.name, row.source));
+                    if let Err(reason) = row.layout {
+                        components::note(ui, &format!("Raw response only · {reason}"));
+                    }
                 }
             }
             return None;
@@ -242,5 +321,29 @@ mod tests {
         );
         form.service = Service::WriteDid;
         assert_eq!(form.build().unwrap(), write);
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    #[test]
+    fn results_remain_bound_to_original_exchange() {
+        let mut panel = super::super::DiagnosticsPanel::default();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tests/vehicle.odx-d");
+        panel.parameters.finish(odx::load(&path));
+        panel.parameters.selected = Some(0);
+        panel.send(None);
+        let first = panel.selected.unwrap();
+        panel.mode = Mode::Raw;
+        panel.raw = "22 F1 90".into();
+        panel.send(None);
+        panel.parameters.finish(Ok(odx::Catalog::default()));
+        assert_eq!(panel.parameters.results.len(), 1);
+        assert_eq!(
+            panel.parameters.results[&first].values.as_ref().unwrap(),
+            &["VIN · WCNX0DEMO00000001"]
+        );
     }
 }

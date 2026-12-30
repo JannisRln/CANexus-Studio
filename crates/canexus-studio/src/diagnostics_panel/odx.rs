@@ -1,6 +1,8 @@
-//! Bounded ODX-D subset: named services with a local, fixed 22 HH LL request.
+//! Bounded ODX-D subset: named services with a fixed 22 HH LL request.
+mod index;
+mod response;
+use index::Index;
 use roxmltree::{Document, Node, ParsingOptions};
-use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -8,11 +10,12 @@ const LIMIT: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Parameter {
     pub name: String,
     pub source: String,
     pub did: u16,
+    pub layout: Result<response::Layout, &'static str>,
 }
 
 #[derive(Default, Debug)]
@@ -84,66 +87,65 @@ impl Catalog {
         }
     }
 
-    fn document(&mut self, source: &str, xml: &str) -> Result<(), String> {
-        let doc = Document::parse_with_options(
-            xml,
-            ParsingOptions {
-                nodes_limit: 250_000,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| format!("{source}: {e}"))?;
-        let root = doc.root_element();
-        if !root.has_tag_name("ODX") {
-            return Err(format!("{source}: expected ODX root"));
-        }
-        let mut requests = BTreeMap::new();
-        for request in root.descendants().filter(|n| n.has_tag_name("REQUEST")) {
-            if let Some(id) = request.attribute("ID") {
-                if requests.insert(id, read_did(request)).is_some() {
-                    return Err(format!("{source}: duplicate request ID"));
-                }
-            }
-        }
-        for service in root
+    fn document<'a>(
+        &mut self,
+        source: &str,
+        root: Node<'a, 'a>,
+        ids: &Index<'a>,
+    ) -> Result<(), String> {
+        let mut budget = 65_536;
+        for layer in root
             .descendants()
-            .filter(|n| n.has_tag_name("DIAG-SERVICE"))
+            .filter(|n| n.is_element() && index::layer(*n))
         {
-            let Some(name) = value(service, "SHORT-NAME") else {
-                self.skip(source, "Unnamed service", "Missing or invalid SHORT-NAME");
+            let Some(layer_name) = value(layer, "SHORT-NAME") else {
+                self.skip(source, "Unnamed layer", "Invalid SHORT-NAME");
                 continue;
             };
-            let reference =
-                child(service, "REQUEST-REF").filter(|r| r.attribute("DOCREF").is_none());
-            let Some(request) = reference
-                .and_then(|r| r.attribute("ID-REF"))
-                .and_then(|id| requests.get(id))
-            else {
-                self.skip(source, name, "No unique local request");
-                continue;
+            let services = match ids.services(layer, &mut Vec::new(), &mut budget) {
+                Ok(s) => s,
+                Err(reason) => {
+                    self.skip(source, layer_name, reason);
+                    continue;
+                }
             };
-            let Some(did) = *request else {
-                self.skip(source, name, "Outside fixed 0x22 profile");
-                continue;
-            };
-            if self.rows.len() >= MAX_ROWS {
-                return Err("Too many parameters (limit 8192)".into());
+            for (name, service) in services {
+                let Some(service) = service else {
+                    self.skip(layer_name, name, "Ambiguous inherited or duplicate service");
+                    continue;
+                };
+                if !service.has_tag_name("DIAG-SERVICE") {
+                    self.skip(layer_name, name, "Outside diagnostic service profile");
+                    continue;
+                }
+                let Some(request) = child(service, "REQUEST-REF")
+                    .and_then(|r| ids.resolve(r))
+                    .filter(|n| n.has_tag_name("REQUEST"))
+                else {
+                    self.skip(source, name, "Missing or ambiguous request reference");
+                    continue;
+                };
+                let Some(did) = read_did(request) else {
+                    self.skip(source, name, "Outside fixed 0x22 profile");
+                    continue;
+                };
+                if self.rows.len() >= MAX_ROWS {
+                    return Err("Too many parameters (limit 8192)".into());
+                }
+                self.rows.push(Parameter {
+                    layout: response::parse(service, ids, did),
+                    name: name.into(),
+                    did,
+                    source: format!("{source} · {layer_name}"),
+                });
             }
-            let layer = service
-                .parent_element()
-                .and_then(|n| n.parent_element())
-                .and_then(|n| value(n, "SHORT-NAME"));
-            self.rows.push(Parameter {
-                name: name.into(),
-                did,
-                source: layer.map_or_else(|| source.into(), |l| format!("{source} · {l}")),
-            });
         }
         Ok(())
     }
 
     fn parse(name: &str, data: &[u8]) -> Result<Self, String> {
         let mut catalog = Self::default();
+        let mut files = Vec::new();
         if name.to_ascii_lowercase().ends_with(".pdx") {
             let mut archive =
                 zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("Invalid PDX: {e}"))?;
@@ -162,16 +164,39 @@ impl Catalog {
                 }
                 let xml = bounded(&mut file, remaining)?;
                 remaining -= xml.len();
-                catalog.document(
-                    &format!("{name} · {member}"),
-                    std::str::from_utf8(&xml).map_err(|_| format!("{member}: expected UTF-8"))?,
-                )?;
+                files.push((
+                    format!("{name} · {member}"),
+                    String::from_utf8(xml).map_err(|_| format!("{member}: expected UTF-8"))?,
+                ));
             }
         } else {
-            catalog.document(
-                name,
-                std::str::from_utf8(data).map_err(|_| "Expected UTF-8 ODX")?,
-            )?;
+            files.push((
+                name.to_owned(),
+                std::str::from_utf8(data)
+                    .map_err(|_| "Expected UTF-8 ODX")?
+                    .to_owned(),
+            ));
+        }
+        let mut docs = Vec::new();
+        let mut nodes = 250_000;
+        for (source, xml) in &files {
+            let doc = Document::parse_with_options(
+                xml,
+                ParsingOptions {
+                    nodes_limit: nodes,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("{source}: {e}"))?;
+            nodes = nodes.saturating_sub(doc.descendants().count() as u32);
+            docs.push((source, doc));
+        }
+        let mut ids = Index::default();
+        for (source, doc) in &docs {
+            ids.add(doc.root_element(), source)?;
+        }
+        for (source, doc) in &docs {
+            catalog.document(source, doc.root_element(), &ids)?;
         }
         if catalog.rows.is_empty() {
             return Err(format!(
@@ -276,5 +301,114 @@ mod tests {
         }
         assert!(bounded(&b"abc"[..], 2).is_err());
         assert!(Catalog::parse("bad.pdx", b"bad").is_err());
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    const XML: &str = include_str!("../../assets/tests/vehicle.odx-d");
+
+    fn parse(xml: &str) -> Result<response::Layout, &'static str> {
+        Catalog::parse("test.odx-d", xml.as_bytes())
+            .unwrap()
+            .rows
+            .remove(0)
+            .layout
+    }
+
+    #[test]
+    fn exact_ascii_and_mismatches() {
+        let nested = XML.replace(
+            r#" REQUEST-BYTE-POS="1" BYTE-LENGTH="2">"#,
+            "><REQUEST-BYTE-POS>1</REQUEST-BYTE-POS><BYTE-LENGTH>2</BYTE-LENGTH>",
+        );
+        assert!(parse(&nested).is_ok());
+        let layout = parse(XML).unwrap();
+        assert_eq!(
+            layout.decode(b"WCNX0DEMO00000001").unwrap(),
+            ["VIN · WCNX0DEMO00000001"]
+        );
+        assert!(layout.decode(b"short").is_err());
+        assert!(layout.decode(&[255; 17]).is_err());
+        for xml in [
+            XML.replace(">98<", ">99<"),
+            XML.replace("REQUEST-BYTE-POS=\"1\"", "REQUEST-BYTE-POS=\"2\""),
+            XML.replace("ID-REF=\"Demo.VinData\"", "ID-REF=\"missing\""),
+            XML.replace(">3<", ">4<"),
+        ] {
+            assert!(parse(&xml).is_err());
+        }
+    }
+
+    #[test]
+    fn linear_signed_little_endian_with_unit() {
+        let xml=XML.replace("A_ASCIISTRING\"","A_INT32\" IS-HIGHLOW-BYTE-ORDER=\"false\"")
+            .replace("A_UNICODE2STRING","A_FLOAT64").replace(">136<",">16<")
+            .replace(">VIN<",">Temperature<")
+            .replace("<CATEGORY>IDENTICAL</CATEGORY>",r#"<CATEGORY>LINEAR</CATEGORY>
+            <COMPU-INTERNAL-TO-PHYS><COMPU-SCALES><COMPU-SCALE>
+            <LOWER-LIMIT>-100</LOWER-LIMIT><UPPER-LIMIT>100</UPPER-LIMIT>
+            <COMPU-RATIONAL-COEFFS><COMPU-NUMERATOR><V>5</V><V>2</V></COMPU-NUMERATOR>
+            <COMPU-DENOMINATOR><V>10</V></COMPU-DENOMINATOR></COMPU-RATIONAL-COEFFS>
+            </COMPU-SCALE></COMPU-SCALES></COMPU-INTERNAL-TO-PHYS>"#)
+            .replace("</DATA-OBJECT-PROP>",r#"<UNIT-REF ID-REF="deg"/></DATA-OBJECT-PROP>"#)
+            .replace("</DATA-OBJECT-PROPS>",r#"</DATA-OBJECT-PROPS><UNIT-SPEC><UNITS><UNIT ID="deg"><DISPLAY-NAME>°C</DISPLAY-NAME></UNIT></UNITS></UNIT-SPEC>"#);
+        let layout = parse(&xml).unwrap();
+        assert_eq!(
+            layout.decode(&[0xf6, 0xff]).unwrap(),
+            ["Temperature · -1.5 °C"]
+        );
+        assert!(layout.decode(&[101, 0]).is_err());
+        assert!(parse(&xml.replace("<V>10</V>", "<V>0</V>")).is_err());
+        assert!(parse(&xml.replace("ID-REF=\"deg\"", "ID-REF=\"missing\"")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use std::io::Write;
+    const BASE: &str = include_str!("../../assets/tests/vehicle.odx-d");
+    fn package(variant: &str) -> Catalog {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, xml) in [("variant.odx-d", variant), ("base.odx-d", BASE)] {
+            archive
+                .start_file(file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(xml.as_bytes()).unwrap();
+        }
+        Catalog::parse("test.pdx", &archive.finish().unwrap().into_inner()).unwrap()
+    }
+    const VARIANT: &str = r#"<ODX><DIAG-LAYER-CONTAINER><SHORT-NAME>VariantContainer</SHORT-NAME>
+        <ECU-VARIANTS><ECU-VARIANT ID="Child"><SHORT-NAME>ChildEcu</SHORT-NAME>
+        <PARENT-REFS><PARENT-REF DOCREF="Demo" DOCTYPE="CONTAINER" ID-REF="Demo.Engine"></PARENT-REF></PARENT-REFS>
+        </ECU-VARIANT></ECU-VARIANTS></DIAG-LAYER-CONTAINER></ODX>"#;
+    #[test]
+    fn inheriting_variant_resolves_across_members_regardless_of_order() {
+        let catalog = package(VARIANT);
+        assert_eq!(catalog.rows.len(), 2);
+        let row = catalog
+            .rows
+            .iter()
+            .find(|r| r.source.contains("ChildEcu"))
+            .unwrap();
+        assert_eq!(row.did, 0xf190);
+        assert!(row.layout.is_ok());
+        let excluded=VARIANT.replace("</PARENT-REF>",r#"<NOT-INHERITED-DIAG-COMMS><NOT-INHERITED-DIAG-COMM><DIAG-COMM-SNREF SHORT-NAME="ReadVehicleIdentificationNumber"/></NOT-INHERITED-DIAG-COMM></NOT-INHERITED-DIAG-COMMS></PARENT-REF>"#);
+        assert_eq!(package(&excluded).rows.len(), 1);
+    }
+    #[test]
+    fn cycles_and_missing_parents_leave_only_the_valid_base() {
+        for variant in [
+            VARIANT.replace("Demo.Engine", "missing"),
+            VARIANT
+                .replace("Demo.Engine", "Child")
+                .replace("DOCREF=\"Demo\"", "DOCREF=\"VariantContainer\""),
+        ] {
+            let catalog = package(&variant);
+            assert_eq!(catalog.rows.len(), 1);
+            assert_eq!(catalog.skipped, 1);
+        }
     }
 }

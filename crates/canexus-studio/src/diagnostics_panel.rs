@@ -58,6 +58,7 @@ impl DiagnosticsPanel {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, tx: Option<&TxLink>) {
         if let Some(number) = self.bus.sync(snapshot, tx, &mut self.controller) {
             self.selected = Some(number);
+            self.parameters.complete(number, &self.controller);
         }
         let live = tx.map(|tx| (snapshot, tx));
         design_system::native_scope(ui, |ui| self.show_contents(ui, live));
@@ -264,6 +265,7 @@ impl DiagnosticsPanel {
     /// Sends the current editor request; the outcome, including a blocked
     /// attempt, is shown in the history and selected for inspection.
     fn send(&mut self, live: Live<'_>) {
+        let parameter = self.parameters.binding(self.mode, &self.form);
         if let Some((snapshot, tx)) = live {
             let sent = self
                 .request()
@@ -271,6 +273,13 @@ impl DiagnosticsPanel {
                 .and_then(|request| self.bus.send(request, snapshot, tx, &mut self.controller));
             self.error = match sent {
                 Ok(number) => {
+                    if number.is_none() {
+                        self.parameters.pending = if self.bus.is_broadcast() {
+                            None
+                        } else {
+                            parameter
+                        };
+                    }
                     self.selected = number.or(self.selected);
                     None
                 }
@@ -284,6 +293,7 @@ impl DiagnosticsPanel {
         match result {
             Ok(number) => {
                 self.selected = Some(number);
+                self.parameters.record(number, parameter, &self.controller);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -406,6 +416,7 @@ impl DiagnosticsPanel {
             .clicked()
             {
                 self.controller.clear_history();
+                self.parameters.results.clear();
                 self.selected = None;
                 self.issues_only = false;
                 self.history_query.clear();
@@ -531,6 +542,7 @@ impl DiagnosticsPanel {
         };
         let edit = ui
             .push_id(entry.number, |ui| {
+                self.parameters.result(ui, entry.number);
                 detail_view(ui, entry, !self.raw.is_empty())
             })
             .inner;

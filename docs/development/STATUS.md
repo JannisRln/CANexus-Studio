@@ -105,6 +105,9 @@
 
 ## DEV-039 — Search UDS history
 
+- Codex, same branch and PR #676 on 098540d. REQ-DIAG-008/010: typed positive response decoding and exchange provenance in diagnostics_panel, synthetic ODX fixtures and documentation.
+- Linux during development: Clippy on Studio binary and tests, 63 selected diagnostics and UDS tests with mock adapter passed. Includes ASCII, signed linear conversion, units, inherited services and exclusions. Final revision checks tracked on PR #676. Physical conformance and manufacturer descriptions remain open.
+
 - Codex, same branch and PR #676, refreshed on a6fbee2. REQ-DIAG-008 partial: read-only ODX-D/PDX catalog for the Diagnostics panel, Studio manifest and lockfile, fixtures and tests.
 - Linux on the ODX increment: Studio binary tests (1752 passed, 25 ignored), both UDS mock capture tests run separately, Studio binary and tests Clippy with warnings denied, project-state and diff checks passed. Includes synthetic XML and generated PDX plus headless light/dark layouts. No vendor conformance or physical ECU evidence.
 

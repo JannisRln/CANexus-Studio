@@ -226,6 +226,10 @@ impl Bus {
         Some(number)
     }
 
+    pub(crate) fn is_broadcast(&self) -> bool {
+        self.all_ecus
+    }
+
     pub(crate) fn blocked_reason(&self, request: &Request) -> Option<String> {
         self.access.blocked_reason(request)
     }
