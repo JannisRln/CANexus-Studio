@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Project-relative path and content of every bundled file.
-pub(crate) const FILES: [(&str, &[u8]); 15] = [
+pub(crate) const FILES: [(&str, &[u8]); 17] = [
     (
         "canexus.toml",
         include_bytes!("../assets/demo-project/canexus.toml"),
@@ -21,6 +21,14 @@ pub(crate) const FILES: [(&str, &[u8]); 15] = [
     (
         "canexus/computed/battery-power.toml",
         include_bytes!("../assets/demo-project/canexus/computed/battery-power.toml"),
+    ),
+    (
+        "vehicle.odx-d",
+        include_bytes!("../assets/demo-project/vehicle.odx-d"),
+    ),
+    (
+        "canexus/diagnostics/demo_ecu.toml",
+        include_bytes!("../assets/demo-project/canexus/diagnostics/demo_ecu.toml"),
     ),
     (
         "canexus/ecus/demo_ecu.toml",
@@ -72,7 +80,7 @@ pub(crate) const FILES: [(&str, &[u8]); 15] = [
 /// Version of the bundled demo content. A new version uses a new folder, so
 /// an older demo (with edits the user may want to keep) is never overwritten
 /// and never mixed with firmware the simulated ECU no longer serves.
-const DEMO_VERSION: u32 = 21;
+const DEMO_VERSION: u32 = 22;
 
 /// Default location: `<state dir>/demo-project-v<version>`.
 pub(crate) fn default_dir() -> Option<PathBuf> {

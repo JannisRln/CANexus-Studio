@@ -212,7 +212,7 @@ inspected exchange available even if it falls outside the results.
 
 In **Console**, choose **Service form** and **Browse services** to find a
 service by name, group or hexadecimal SID. **Favorite** pins the selected
-service while this panel stays open. **Change session** and **Tester Present**
+service for this panel. Update a project profile to share the pins. **Change session** and **Tester Present**
 open their forms with positive responses enabled. Check the target and
 preview before sending. The live session label reports the last recorded session
 for a single route, including requests with a suppressed positive response.
@@ -232,13 +232,13 @@ changes the target, grants permission or sends a request.
 ### Named reads from ODX-D and PDX (REQ-DIAG-008, partial)
 
 In **Console → Service form → ODX / PDX**, choose **Open ODX-D or PDX…**.
-Try [the synthetic VIN fixture](../../crates/canexus-studio/assets/tests/vehicle.odx-d)
+Try [the synthetic VIN fixture](../../crates/canexus-studio/assets/demo-project/vehicle.odx-d)
 with **Demo ECU**. Search for `Engine F190`, select the parameter and check
 the preview `22 F1 90`. Send explicitly to read the demo VIN. A choice
 prepares a single read and leaves the target, raw draft, write DID, write
 data and permissions unchanged. The write DID starts blank. **Unload**
 removes the panel-local catalog. A failed replacement retains the previous
-catalog. There is no project persistence or automatic ECU association.
+catalog. A project profile can remember the path and load it on selection.
 
 The background loader scans UTF-8 ODX-D XML (.odx-d or .odx) and .odx-d
 members of a PDX ZIP in memory. It lists DIAG-SERVICE short names with a
@@ -279,3 +279,39 @@ and local overrides. Ambiguous parent definitions are skipped. Missing or
 cyclic parents invalidate the affected layer. The loader bounds traversal
 at 65,536 layer and service visits per document. It does not infer a vehicle
 variant, implement vendor-specific precedence rules or access external files.
+
+### Shared ECU profiles
+
+Open **Diagnostics → ECUs & services** in a project. Wide panels have a
+resizable list on the left. Narrow panels put the same list in a collapsible
+section above the console. Choose an ECU to apply its measurement settings,
+favorites and optional catalog. This does not start a measurement or send a
+request. The demo ECU always keeps its own offline addressing. Check the
+active target before pressing Send.
+
+Try **Engine ECU** in the bundled demo, wait for the import, then choose
+**VIN** under **Saved reads**. Check the preview and send to the demo ECU.
+A saved single DID uses the form and can bind to a unique matching catalog
+entry. Multiple DIDs and DTC requests also open in the form. Raw and write drafts stay untouched.
+
+1. Choose the bus settings. With no measurement running use **Profile settings**
+   to configure the future measurement channel and IDs. A three-digit hex ID
+   is standard. Use four to eight digits to select extended addressing.
+2. Pin services in the form and optionally open a catalog inside the project.
+   Under **Profile settings**, enter a stable lowercase file ID and an ECU
+   name. Choose **Create profile** or **Update profile**.
+3. Prepare a DID or DTC read, enter its name and use **Add read**. Reusing the
+   name offers **Replace read**. **Remove** edits the draft.
+4. Use **Save project**. Commit the profile and the referenced catalog
+   together if redistribution is permitted. Opening a profile only reads
+   the catalog. It never copies or rewrites the catalog.
+
+The [demo profile](../../crates/canexus-studio/assets/demo-project/canexus/diagnostics/demo_ecu.toml)
+illustrates the schema. Each profile is one normal project object under
+`canexus/diagnostics/<id>.toml`. The optional discovery key is
+`diagnostics`. Catalog paths start at the project root. Channel names
+survive reordering. A missing channel never falls back to another one.
+A profile can store up to 64 named reads. A project accepts up to 128 profiles.
+Changing an ECU clears request authorizations. Sessions, Tester Present
+activation, raw editor drafts, write payloads, received values and exchange
+history remain outside the shared profile. The selection itself is local.

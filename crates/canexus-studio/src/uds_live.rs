@@ -39,6 +39,7 @@ struct Waiting {
 pub(crate) struct Bus {
     epoch: u64,
     channel: Option<u32>,
+    profile_channel: Option<String>,
     request: String,
     response: String,
     timeout_ms: u32,
@@ -59,6 +60,7 @@ impl Default for Bus {
         Self {
             epoch: 0,
             channel: None,
+            profile_channel: None,
             request: "7E0".into(),
             response: "7E8".into(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -142,6 +144,130 @@ pub(crate) fn inspect(ui: &mut egui::Ui, x: &Exchange) -> Option<u64> {
     jump
 }
 
+/// Portable physical route. Channel names are resolved by the project.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Target {
+    pub channel: String,
+    pub request_id: String,
+    pub response_id: String,
+    pub timeout_ms: u32,
+    #[serde(default)]
+    pub can_fd: bool,
+    #[serde(default)]
+    pub bit_rate_switch: bool,
+}
+
+impl Target {
+    pub fn validate(&self) -> Result<(), String> {
+        let request = parse_id(&self.request_id).ok_or("Invalid request CAN ID")?;
+        let response = parse_id(&self.response_id).ok_or("Invalid response CAN ID")?;
+        if request == response
+            || Some(request) == CanId::standard(0x7df)
+            || Some(request) == CanId::extended(0x18db33f1)
+        {
+            return Err("Choose a physical request ID and a distinct response ID".into());
+        }
+        if !(50..=10_000).contains(&self.timeout_ms) || (self.bit_rate_switch && !self.can_fd) {
+            return Err("Check timeout (50–10000 ms) and CAN FD settings".into());
+        }
+        Ok(())
+    }
+}
+
+impl Bus {
+    pub(crate) fn resolve_profile_channel(&mut self, channels: &[String]) {
+        if let Some(name) = &self.profile_channel {
+            self.channel = channels.iter().position(|c| c == name).map(|i| i as u32);
+        }
+    }
+
+    pub(crate) fn offline_profile(&mut self, ui: &mut egui::Ui, channels: &[String]) {
+        let selected = self.channel.unwrap_or(0) as usize;
+        let name = channels
+            .get(selected)
+            .map_or("Missing channel", String::as_str);
+        ds::combo(ui, "profile-channel", "Measurement channel", name, |ui| {
+            for (index, channel) in channels.iter().enumerate() {
+                if ui.selectable_label(index == selected, channel).clicked() {
+                    self.channel = Some(index as u32);
+                    self.profile_channel = Some(channel.clone());
+                }
+            }
+        });
+        for (text, label) in [
+            (&mut self.request, "Request ID"),
+            (&mut self.response, "Response ID"),
+        ] {
+            let invalid = parse_id(text).is_none();
+            ds::text_field(
+                ui,
+                label,
+                egui::TextEdit::singleline(text).desired_width(100.0),
+                invalid,
+            );
+        }
+        ds::numeric_field(
+            ui,
+            "Reply timeout",
+            egui::DragValue::new(&mut self.timeout_ms)
+                .range(50..=10_000)
+                .suffix(" ms"),
+        );
+        ds::checkbox(ui, &mut self.fd, "CAN FD");
+        if self.fd {
+            ds::checkbox(ui, &mut self.bit_rate_switch, "Bit rate switch");
+        }
+    }
+
+    pub(crate) fn profile_target(&self, channels: &[String]) -> Result<Target, String> {
+        if self.all_ecus {
+            return Err("Select a single ECU first".into());
+        }
+        if self.channel.is_none() && self.profile_channel.is_some() {
+            return Err("Missing profile channel".into());
+        }
+        let channel = channels
+            .get(self.channel.unwrap_or(0) as usize)
+            .ok_or("No matching project channel")?;
+        let target = Target {
+            channel: channel.clone(),
+            request_id: self.request.trim().into(),
+            response_id: self.response.trim().into(),
+            timeout_ms: self.timeout_ms,
+            can_fd: self.fd,
+            bit_rate_switch: self.fd && self.bit_rate_switch,
+        };
+        target.validate()?;
+        Ok(target)
+    }
+
+    pub(crate) fn apply_target(
+        &mut self,
+        target: &Target,
+        channels: &[String],
+    ) -> Result<(), String> {
+        if self.waiting.is_some() {
+            return Err("Wait for the current exchange to finish".into());
+        }
+        target.validate()?;
+        let channel = channels
+            .iter()
+            .position(|name| name == &target.channel)
+            .ok_or("Unknown project channel")?;
+        self.channel = Some(channel as u32);
+        self.profile_channel = Some(target.channel.clone());
+        self.all_ecus = false;
+        self.request.clone_from(&target.request_id);
+        self.response.clone_from(&target.response_id);
+        self.fd = target.can_fd;
+        self.bit_rate_switch = target.bit_rate_switch;
+        self.timeout_ms = target.timeout_ms;
+        self.access = Access::default();
+        Ok(())
+    }
+}
+
 impl Bus {
     fn route(&self) -> Option<Route> {
         let route = Route {
@@ -193,7 +319,8 @@ impl Bus {
         }
         if let Some(tx) = tx {
             let channels = tx.target().transmit_channels();
-            if self.channel.is_none_or(|c| !channels.contains(&c)) {
+            if self.profile_channel.is_none() && self.channel.is_none_or(|c| !channels.contains(&c))
+            {
                 self.channel = channels.first().copied();
             }
         }
@@ -242,6 +369,9 @@ impl Bus {
         let Some(channel) = self.channel else {
             return Some("No channel of this measurement can send".into());
         };
+        if self.profile_channel.is_some() && !tx.target().transmit_channels().contains(&channel) {
+            return Some("Profile channel unavailable. Choose a channel explicitly.".into());
+        }
         if let Some(reason) = tx.target().channel_problem(channel) {
             return Some(reason);
         }
@@ -317,6 +447,7 @@ impl Bus {
                 let label = format!("CAN {}", channel + 1);
                 if ds::toggle_button(ui, self.channel == Some(channel), &label, true).clicked() {
                     self.channel = Some(channel);
+                    self.profile_channel = None;
                 }
             }
             for (label, text) in [
@@ -567,6 +698,26 @@ pub(crate) fn target_switch(ui: &mut egui::Ui, demo: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_channel_survives_reordering_and_never_falls_back_when_missing() {
+        let mut bus = Bus::default();
+        bus.access.raw = true;
+        bus.access.state_changing = true;
+        let channels = ["body".to_owned(), "engine".to_owned()];
+        let mut target = bus.profile_target(&channels).unwrap();
+        target.channel = "engine".into();
+        target.request_id = "000007E0".into();
+        bus.apply_target(&target, &channels).unwrap();
+        assert!(!bus.access.raw && !bus.access.state_changing);
+        assert_eq!(bus.channel, Some(1));
+        assert!(bus.route().unwrap().request.is_extended());
+        bus.resolve_profile_channel(&channels[1..]);
+        assert_eq!(bus.channel, Some(0));
+        bus.resolve_profile_channel(&channels[..1]);
+        assert!(bus.channel.is_none());
+        assert!(bus.route().is_none());
+    }
+
     #[test]
     fn route_format_preserves_ide() {
         assert_eq!(parse_id("7E0"), CanId::standard(0x7e0));

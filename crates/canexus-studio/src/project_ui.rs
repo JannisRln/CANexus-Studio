@@ -830,6 +830,24 @@ impl ProjectUi {
         self.stage_object(ObjectId(ObjectKind::TracePresets, id.to_owned()), table)
     }
 
+    pub(crate) fn diagnostic_profiles(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.objects_of(ObjectKind::Diagnostics)
+    }
+
+    pub(crate) fn stage_diagnostic_profile(
+        &mut self,
+        id: &str,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("finish the pending project operation first".into());
+        }
+        self.stage_object(
+            ObjectId(ObjectKind::Diagnostics, id.to_owned()),
+            Some(table),
+        )
+    }
+
     /// Macros by the name of their file, unsaved edits included.
     pub(crate) fn macros(&self) -> impl Iterator<Item = (&str, &str)> {
         self.objects_of(ObjectKind::Macros)
@@ -1407,6 +1425,7 @@ impl ProjectUi {
                         | ObjectKind::Metadata
                         | ObjectKind::Triggers
                         | ObjectKind::Computed
+                        | ObjectKind::Diagnostics
                         | ObjectKind::TracePresets
                         | ObjectKind::Macros
                 )
@@ -4235,6 +4254,47 @@ mod tests {
         )
         .unwrap();
         assert!(ui.save_needs_stop(), "an ECU affects the measurement");
+    }
+
+    #[test]
+    fn diagnostic_profile_requires_explicit_save_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut ui = ProjectUi::with_store_path(None);
+        open(&mut ui, &mut SignalWorkspace::new(), &file);
+        let table: toml::Table =
+            include_str!("../assets/demo-project/canexus/diagnostics/demo_ecu.toml")
+                .replace("can1_powertrain", "CAN1")
+                .parse()
+                .unwrap();
+        let target = dir.path().join("canexus/diagnostics/demo_ecu.toml");
+        ui.stage_diagnostic_profile("demo_ecu", table.clone())
+            .unwrap();
+        assert!(!target.exists());
+        assert!(ui.configuration_dirty());
+        assert!(!ui.save_needs_stop());
+        ui.discard_configuration_drafts();
+        assert_eq!(ui.diagnostic_profiles().count(), 0);
+        ui.stage_diagnostic_profile("demo_ecu", table.clone())
+            .unwrap();
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            fs::read_to_string(target)
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap(),
+            table
+        );
+        let mut reopened = ProjectUi::with_store_path(None);
+        open(&mut reopened, &mut SignalWorkspace::new(), &file);
+        assert_eq!(reopened.diagnostic_profiles().next().unwrap().0, "demo_ecu");
+        assert!(!reopened.configuration_dirty());
     }
 
     #[test]

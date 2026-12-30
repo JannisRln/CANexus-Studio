@@ -120,6 +120,7 @@ impl Catalog {
         let mut triggers = 0;
         let mut computed = 0;
         let mut trace_presets = 0;
+        let mut diagnostics = 0;
         let mut macros = 0;
         let mut bytes = 0;
         for (id, file) in &self.0 {
@@ -168,6 +169,21 @@ impl Catalog {
                 let name = table.get("name").and_then(Value::as_str);
                 if name.is_none_or(|name| name.trim().is_empty()) {
                     return Err(bad("a Trace preset needs a name"));
+                }
+                continue;
+            }
+            if id.0 == Kind::Diagnostics {
+                diagnostics += 1;
+                if diagnostics > 128 {
+                    return Err(bad("too many diagnostic profiles"));
+                }
+                // Studio validates the protocol fields and reports unsupported profiles.
+                if table
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|name| name.trim().is_empty())
+                {
+                    return Err(bad("a diagnostic profile needs a name"));
                 }
                 continue;
             }

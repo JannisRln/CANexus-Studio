@@ -243,7 +243,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    const XML: &str = include_str!("../../assets/tests/vehicle.odx-d");
+    const XML: &str = include_str!("../../assets/demo-project/vehicle.odx-d");
 
     #[test]
     fn decimal_constants_and_local_references() {
@@ -307,7 +307,7 @@ mod tests {
 #[cfg(test)]
 mod response_tests {
     use super::*;
-    const XML: &str = include_str!("../../assets/tests/vehicle.odx-d");
+    const XML: &str = include_str!("../../assets/demo-project/vehicle.odx-d");
 
     fn parse(xml: &str) -> Result<response::Layout, &'static str> {
         Catalog::parse("test.odx-d", xml.as_bytes())
@@ -369,7 +369,7 @@ mod response_tests {
 mod layer_tests {
     use super::*;
     use std::io::Write;
-    const BASE: &str = include_str!("../../assets/tests/vehicle.odx-d");
+    const BASE: &str = include_str!("../../assets/demo-project/vehicle.odx-d");
     fn package(variant: &str) -> Catalog {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (file, xml) in [("variant.odx-d", variant), ("base.odx-d", BASE)] {

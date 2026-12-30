@@ -109,8 +109,10 @@ fn write_set(dir: &Path, id: &str, title: &str) {
         id,
         &format!("name='{title}'\nsteps=[{{run='measurement.start'}}, {{wait_ms=5}}]"),
     );
+    stage(&mut session, Kind::Diagnostics, id,
+          &format!("name='{title}'\n[transport]\nchannel='can1'\nrequest_id='7E0'\nresponse_id='7E8'\ntimeout_ms=1000\n[requests]\nvin='22 F1 90'"));
     session.save().unwrap();
-    assert_eq!(session.outcomes().len(), 9);
+    assert_eq!(session.outcomes().len(), 10);
     WorkspaceEdit::open(&project)
         .unwrap()
         .save(Some(&page(id, title)))
@@ -135,7 +137,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
             write_set(root, id, title);
             git(root, &["add", "."]);
             let diff = git(root, &["diff", "--cached", "--name-only"]);
-            assert_eq!(diff.lines().count(), 10);
+            assert_eq!(diff.lines().count(), 11);
             let own = |p: &str| {
                 p.ends_with(&format!("/{id}.toml"))
                     || p.ends_with(&format!("/pages/{id}/page.toml"))
@@ -149,7 +151,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
     for bytes in ["first", "rebuilt"] {
         fs::write(a.join("build/app.elf"), bytes).unwrap();
         let loaded = load(&project).unwrap();
-        assert_eq!(loaded.objects.files().len(), 18);
+        assert_eq!(loaded.objects.files().len(), 20);
         assert_eq!(loaded.resources.len(), 1);
         assert_eq!(loaded.resources[0].path, a.join("build/app.elf"));
         assert!(loaded.definition.resources.is_empty());
@@ -166,7 +168,7 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
     }
     assert_eq!(
         load(&b.join("canexus.toml")).unwrap().objects.files().len(),
-        9
+        10
     );
 }
 
@@ -201,7 +203,7 @@ fn moved_project_reopens_and_saves_without_using_the_old_location() {
 
     let manifest = moved.join("canexus.toml");
     let (loaded, mut edit) = WorkspaceEdit::open_project(&manifest).unwrap();
-    assert_eq!(loaded.objects.files().len(), 9);
+    assert_eq!(loaded.objects.files().len(), 10);
     assert_eq!(loaded.resources.len(), 1);
     assert_eq!(loaded.resources[0].path, moved.join("build/app.elf"));
     assert_eq!(

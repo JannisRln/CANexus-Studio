@@ -12,12 +12,13 @@ pub enum Kind {
     Measurements,
     Triggers,
     Computed,
+    Diagnostics,
     TracePresets,
     Macros,
 }
 
 impl Kind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Pages,
         Self::Ecus,
         Self::Symbols,
@@ -26,6 +27,7 @@ impl Kind {
         Self::Measurements,
         Self::Triggers,
         Self::Computed,
+        Self::Diagnostics,
         Self::TracePresets,
         Self::Macros,
     ];
@@ -39,6 +41,7 @@ impl Kind {
             Self::Measurements => "measurements",
             Self::Triggers => "triggers",
             Self::Computed => "computed",
+            Self::Diagnostics => "diagnostics",
             Self::TracePresets => "trace-presets",
             Self::Macros => "macros",
         }
