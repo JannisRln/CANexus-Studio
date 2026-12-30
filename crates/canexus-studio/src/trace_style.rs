@@ -623,7 +623,10 @@ pub(crate) fn previous_changes(
     row: &TraceRow<'_>,
 ) -> ByteChanges {
     if transports_message(slots, row.event) {
-        let transfer = shown_transfer(slots, transfers, row.event);
+        // Without a frame before this one the view compares nothing.
+        let transfer = row
+            .previous
+            .and_then(|_| shown_transfer(slots, transfers, row.event));
         let changed = transfer.and_then(|transfer| transfer.changed_bytes(row.event));
         return changed.map_or_else(ByteChanges::default, |changed| ByteChanges {
             changed,
@@ -918,6 +921,8 @@ mod tests {
             assert_eq!(changes(alone), ByteChanges::default(), "{alone}");
         }
         assert_eq!([changes(4), changes(5)], [compared(0), compared(0b100)]);
+        let alone = previous_changes(&slots, log, &row(&events[5], None));
+        assert_eq!(alone, ByteChanges::default());
         // Without a J1939 DBC they are ordinary frames.
         let last = row(&events[5], Some(&events[4]));
         assert!(previous_changes(&[], log, &last).changed & 1 == 1);

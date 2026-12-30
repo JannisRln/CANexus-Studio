@@ -77,7 +77,7 @@ Signals of the last frame can be dragged and added to Graphics and Numeric like 
 
 Since 2026-12-30 the last frame is compared with the same message before it (same PGN, sender and destination), in the column **Change**, in the filter "Changed only", in the highlighting of changes and in the expanded signals. All other transport frames are not compared, because their bytes belong to different packets. After an incomplete transfer, lost frames or a jump in a replay there is no message before the next one, and the Trace says so. A chosen reference frame is compared in the same way ([Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29)).
 
-In the Data column each data packet is compared with the same place in the message before, not with the packet before it. The changed bytes thus have the accent color in the packet that carries them. The packet number and the filling after the message never count as changed. While there is nothing to compare with, and in announcements and acknowledgements, all bytes have the normal color.
+In the Data column each data packet is compared with the same place in the message before, not with the packet before it. The changed bytes thus have the accent color in the packet that carries them. The packet number and the filling after the message never count as changed. While there is nothing to compare with, and in announcements and acknowledgements, all bytes have the normal color. As for other messages, the chronological Trace compares only while the column Change is shown.
 
 Since 2026-12-28 fill bytes of the last packet and reserved bytes of the transport protocol may have any value (DEV-DEC-119). Before, an ECU that fills with 0x00 instead of 0xFF lost the whole message.
 
