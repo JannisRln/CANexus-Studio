@@ -54,7 +54,13 @@ REQ-CMD-001/003 (partial), REQ-CMD-002 (stable names), REQ-CMD-005; [DEV-DEC-153
 - A key runs the same checked command as the menu. Without effect it says why. Behind a dialog only commands that stop something run. While the user types, a text field keeps its Ctrl keys except those that save or stop.
 - The local settings file keeps only the differences, by the stable name of the command, for example `"commands": {"keys": {"recording.start": "Ctrl+Shift+R"}}`. Nothing is written to the project.
 
-Not included: keys for plugin commands, for pages and for views, shared presets in the project.
+Not included: keys for plugin commands and for views, shared presets in the project.
+
+### Commands for pages (2026-12-30)
+
+REQ-CMD-001. **Next page**, **Previous page** and **Page 1** to **Page 9** show a page of the main window. They have no key at first, can get one like every command, and can be steps of a macro. The number is the place in the page strip, so the same keys work in every project; after moving a page, its number is another one. After the last page comes the first. Pages in windows of their own are not counted. The command palette lists the pages by their names, with the key.
+
+Code: `page_for` in `project_pages.rs`. Test: `pages_are_shown_by_place_and_by_direction`.
 
 Code: `keymap.rs`, `keymap/editor.rs`. Tests: `keymap::tests`, `keymap::editor::tests`, `changed_keys_are_kept_with_the_other_settings`, `a_changed_key_runs_its_command_and_the_start_page_only_opens_projects`.
 

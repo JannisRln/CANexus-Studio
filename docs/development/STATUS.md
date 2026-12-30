@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-025 — Commands for pages, changed bytes of J1939 packets (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: page commands in `main.rs`, `command_palette.rs`, `project_pages.rs`; `trace_style.rs`, `changed_bytes` in `j1939_transport.rs`. REQ-CMD-001 (partial), REQ-TRACE-069 (partial).
+- Added: [commands to show a page](DEV-025-application-shell.md#commands-for-pages-2026-12-30), for keys and macros.
+- Fixed: the Data column of the Trace colored the bytes of a J1939 data packet as changed because it compared them with the packet before. It now [compares the same place in the message before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
+- Evidence (Linux, local): EVIDENCE
+- Remaining: keys and macros for plugin commands, once the plugin interface is stable. For REQ-TRACE-069: the colored bytes of ISO-TP frames still compare single frames.
+
 ## DEV-025 — Macros of the project (2026-12-30)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `fc011067`; PR #682. Owned scope: object kind `macros` in `canexus-project`; Studio `macros/shared.rs` (new), Tools > Macros in `main.rs`, `command_palette.rs`. REQ-CMD-005, REQ-CMD-001 (partial), DEV-DEC-171.
 - Added: a macro can be [shared with the project](DEV-025-application-shell.md#macros-of-the-project-2026-12-30), one file each and without its key.
 - Fixed: opening an interrupted recording could fail with "file not found" when its file of XCP contexts was deleted at that moment. This was the failed `rust (windows-latest)` check on main `2a0b3c76`; `a_file_that_is_deleted_meanwhile_holds_no_contexts` reproduces it on Linux.
 - Evidence (Linux, local): Clippy; 3830 workspace tests passed, 86 ignored; seven X11 workflow tests of the desktop job with a release build before the fix above, the one for the project start with a debug build after it, since its list of project folders had to be extended. In the running app (Xvfb, dark, demo project): a shared macro run, shared, saved, deleted and copied; one that cannot be read shown disabled. Not checked: native Windows use.
-- Remaining: keys and macros for plugin commands and pages.
+- Remaining: see the entry above.
 
 ## DEV-025 — Comparisons in the Trace for messages of several frames (2026-12-30)
 
@@ -14,7 +22,7 @@
 - Fixed: the column Change, "Changed only" and the highlighting compared the last packet of a J1939 message with the packet before it, so they always showed a change. They now [compare the whole message with the one before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
 - Added: the expanded signals of such a message show the previous value and the difference. The column "vs Reference" compares whole J1939 messages and whole diagnostic requests.
 - Evidence (Linux, local): the same test run. In the running app (Xvfb, dark, a short recording): the reference column and the expanded signals for a J1939 torque of 200 and then 250 Nm. Not checked: native Windows use, a measurement with hardware.
-- Remaining for REQ-TRACE-055: ISO-TP other than UDS; detached windows and Windows by hand. For REQ-TRACE-069: the colored bytes of the Data column still compare single frames.
+- Remaining for REQ-TRACE-055: ISO-TP other than UDS; detached windows and Windows by hand. For REQ-TRACE-069: see the entry at the top.
 
 ## DEV-025 — Frame Difference for whole messages (2026-12-29)
 

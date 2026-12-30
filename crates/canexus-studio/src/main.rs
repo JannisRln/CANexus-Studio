@@ -3649,9 +3649,9 @@ impl Panels<'_> {
                             } else {
                                 let bytes = if column == Column::Data {
                                     let (changes, due) = if mode == TraceMode::Fixed {
-                                        trace.shown_payloads.changes(row, now)
+                                        trace.shown_payloads.changes(dbc, view.transfers, row, now)
                                     } else {
-                                        (trace_style::previous_changes(row), None)
+                                        (trace_style::previous_changes(dbc, view.transfers, row), None)
                                     };
                                     if let Some(due) = due {
                                         ui.ctx().request_repaint_after(

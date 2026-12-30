@@ -176,6 +176,25 @@ impl Transfer {
         self.previous.as_deref()
     }
 
+    /// The bytes of the data packet `event` that differ from the same place in
+    /// the message before, one bit per byte of the frame. `None` if there is
+    /// nothing to compare with.
+    pub(crate) fn changed_bytes(&self, event: &Observed<CanFrame>) -> Option<u64> {
+        const PACKET_BYTES: usize = 7;
+        if (event.value.id().raw() >> 16) & 0xFF != 0xEB {
+            return None;
+        }
+        let (number, data) = event.value.data().split_first()?;
+        let start = usize::from(*number).checked_sub(1)? * PACKET_BYTES;
+        let (before, length) = (self.previous()?, self.payload()?.len());
+        let changed = (start..length)
+            .zip(data)
+            .filter(|&(place, byte)| before.get(place) != Some(byte))
+            // The packet number is the first byte of the frame.
+            .fold(0, |changed, (place, _)| changed | 2 << (place - start));
+        Some(changed)
+    }
+
     /// The DBC message of the transferred group, by the same rule as for a
     /// single frame ([`trace_signals::find_message`]).
     pub(crate) fn message<'a>(
