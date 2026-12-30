@@ -324,11 +324,46 @@ fn the_oldest_links_are_dropped_first() {
     log.add(transfer(21).1, 6);
     assert!(log.get(&second[0]).is_none());
     assert!(log.get(&first[2]).is_some());
-    let links = log.links();
-    assert_eq!(
-        (links.frames.len(), links.linked, links.order.len()),
-        (6, 6, 2)
-    );
+    {
+        let links = log.links();
+        assert_eq!(
+            (links.frames.len(), links.linked, links.order.len()),
+            (6, 6, 2)
+        );
+    }
+    // Nothing is left of messages that are no longer linked.
+    log.add(transfer(31).1, 2);
+    assert!(log.links().latest.is_empty());
+}
+
+#[test]
+fn a_transfer_knows_the_same_message_before_it() {
+    let previous = |collector: &TransferCollector, last: &Observed<CanFrame>| {
+        let transfer = collector.log().get(last).unwrap();
+        transfer.previous().map(<[u8]>::to_vec)
+    };
+    let payload: Vec<u8> = (0..10).collect();
+    let mut collector = TransferCollector::default();
+    let runs: Vec<_> = (0..6)
+        .map(|run| broadcast(1 + run * 10, run * 1000))
+        .collect();
+    collector.observe(&runs[0]);
+    collector.observe(&runs[1]);
+    assert_eq!(previous(&collector, &runs[0][2]), None);
+    assert_eq!(previous(&collector, &runs[1][2]), Some(payload.clone()));
+    // An incomplete one or lost frames in between: nobody knows the message
+    // before this one.
+    collector.observe(&[runs[2][0], runs[2][2]]);
+    collector.observe(&runs[3]);
+    assert_eq!(previous(&collector, &runs[3][2]), None);
+    collector.note_loss(1);
+    collector.observe(&runs[4]);
+    assert_eq!(previous(&collector, &runs[4][2]), None);
+    collector.observe(&runs[5]);
+    assert_eq!(previous(&collector, &runs[5][2]), Some(payload));
+    // Again from the beginning, as in a replay loop.
+    collector.observe(&runs[0]);
+    assert_eq!(previous(&collector, &runs[0][2]), None);
 }
 
 /// Recording in memory; `None` is an unreadable record.

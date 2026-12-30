@@ -33,7 +33,9 @@ use canexus_core::{
 
 use crate::{
     dbc_library::{DbcMessageRef, DbcSlot, FrameMatch},
-    j1939_transport::{completed_signals, event_message, Transfer, TransferLog},
+    j1939_transport::{
+        completed_signals, completed_transfer, event_message, Transfer, TransferLog,
+    },
 };
 
 /// Most frames expanded at once in one view; the oldest expansion is dropped.
@@ -1295,7 +1297,12 @@ pub(crate) fn draw_children(
     let columns = signal_columns(width, compare);
     let previous = compare.then(|| {
         if is_transferred {
-            return Err("not compared for multi-frame messages".to_owned());
+            return completed_transfer(transfers, event)
+                .and_then(|transfer| {
+                    let before = transfer.previous()?;
+                    Some(decode_transfer(slots, &transfer, before, limit))
+                })
+                .ok_or_else(|| crate::trace_change::NO_PREVIOUS_MESSAGE.to_owned());
         }
         crate::trace_change::comparable_previous(row)
             .map(|event| decode_frame(slots, event, limit))

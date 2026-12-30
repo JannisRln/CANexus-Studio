@@ -1,12 +1,20 @@
 # Implementation status
 
+## DEV-025 — Comparisons in the Trace for messages of several frames (2026-12-30)
+
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `BASE`; PR #NEXT. Owned scope: `trace_change.rs`, `trace_change_marks.rs`, `j1939_transport.rs` (message before a transfer), expanded signals in `trace_signals.rs`. REQ-TRACE-055, REQ-TRACE-069 (partial).
+- Fixed: the column Change, "Changed only" and the highlighting compared the last packet of a J1939 message with the packet before it, so they always showed a change. They now [compare the whole message with the one before](DEV-046-j1939-integration.md#multi-frame-messages-in-trace-2026-12-23).
+- Added: the expanded signals of such a message show the previous value and the difference. The column "vs Reference" compares whole J1939 messages and whole diagnostic requests.
+- Evidence (Linux, local): EVIDENCE
+- Remaining for REQ-TRACE-055: ISO-TP other than UDS; detached windows and Windows by hand. For REQ-TRACE-069: the colored bytes of the Data column still compare single frames.
+
 ## DEV-025 — Frame Difference for whole messages (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `2a0b3c76`; PR #681. Owned scope: `inspector_diff.rs`, `Exchange::messages` in `canexus-plugin-uds`, horizontal scroll bar of the Trace in `main.rs`. REQ-TRACE-055, DEV-DEC-170.
 - Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) compares whole J1939 transfers and whole diagnostic requests with their answers.
 - Fixed: in a Trace with few rows the horizontal scroll bar lay on the last row and took its clicks. It now has its own space below the rows.
 - Evidence (Linux, local): Clippy; 3824 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark, two short recordings): a changed value in the last packet of a J1939 broadcast, seen from the first packets; two reads of a software version with an answer in several frames; the last row of the Trace selected with one click. Not checked: native Windows use, a measurement with hardware.
-- Remaining for REQ-TRACE-055: the column "vs Reference" compares single frames; ISO-TP other than UDS; detached windows and Windows by hand.
+- Remaining for REQ-TRACE-055: see the entry above.
 
 ## DEV-029 — Merge driver for Git (2026-12-29)
 

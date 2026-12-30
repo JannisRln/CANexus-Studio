@@ -678,11 +678,13 @@ impl Trace {
         rows.retain(|row| filters.matches(row, ctx));
         if self.changed_only() {
             let unknown = self.controls.changed_unknown;
-            rows.retain(|row| match trace_change::row_change(ctx.dbc, row) {
-                trace_change::Change::Changed { .. } => true,
-                trace_change::Change::Unknown(_) => unknown,
-                trace_change::Change::Unchanged => false,
-            });
+            rows.retain(
+                |row| match trace_change::row_change(ctx.dbc, ctx.transfers, row) {
+                    trace_change::Change::Changed { .. } => true,
+                    trace_change::Change::Unknown(_) => unknown,
+                    trace_change::Change::Unchanged => false,
+                },
+            );
         }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -3252,7 +3254,7 @@ impl Panels<'_> {
             let highlight_ms = trace.controls.highlight_ms.filter(|_| mode == TraceMode::Fixed);
             if let Some(duration) = highlight_ms {
                 let live = trace.page_anchor == SequenceAnchor::Latest;
-                trace.change_marks.observe(dbc, &rows, live, now);
+                trace.change_marks.observe(dbc, view.transfers, &rows, live, now);
                 if let Some(remaining) = trace.change_marks.next_expiry(now, duration) {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
@@ -4681,10 +4683,10 @@ fn column_tooltip(column: Column) -> &'static str {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
         Column::Change => {
-            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. A J1939 message of several frames is compared at its last frame with the same message before it. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
         }
         Column::Reference => {
-            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
+            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". J1939 messages of several frames and diagnostic requests are compared as a whole, at their last frame. The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
         }
         Column::Plugin { .. } => {
             "Computed by the plugin of this view for the displayed frames. \"\u{2026}\" is not computed yet, a muted value belongs to an earlier frame of a Fixed row, \"\u{2014}\" does not apply. Not sortable or filterable.\n"
@@ -4693,14 +4695,11 @@ fn column_tooltip(column: Column) -> &'static str {
     }
 }
 
-/// Comparison of `event` with the view's pinned reference: the reference
-/// frame itself, another message (not comparable), or what changed.
+/// Comparison of `event` with the view's pinned reference.
 fn reference_cell(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> String {
     match view.reference {
         None => "\u{2014}".to_owned(),
-        Some(reference) if reference.id == event.id => "Reference".to_owned(),
-        Some(reference) if !same_identity(reference, event) => "Other message".to_owned(),
-        Some(reference) => trace_change::compare(view.dbc, Some(reference), event).text(),
+        Some(reference) => trace_change::reference_text(view.dbc, view.transfers, reference, event),
     }
 }
 
@@ -4750,7 +4749,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             .unwrap_or_else(|| trace_profile::fallback(event.value.data())),
         Column::Age => view.age_cell(&event.timestamp),
         Column::Status => trace_timing::status(view.timing, event).to_owned(),
-        Column::Change => trace_change::row_change(view.dbc, row).text(),
+        Column::Change => trace_change::row_change(view.dbc, view.transfers, row).text(),
         Column::Reference => reference_cell(view, event),
         Column::Plugin { index, .. } => view
             .plugin
@@ -4871,7 +4870,7 @@ fn quiet_cell(column: Column, text: &str) -> bool {
         || match column {
             Column::Plugin { .. } => text == trace_values::PENDING,
             Column::Change => text == "Unchanged" || text.starts_with("Unknown: "),
-            Column::Reference => text == "Unchanged" || text == "Other message",
+            Column::Reference => text == "Unchanged" || text == trace_change::OTHER_MESSAGE,
             _ => false,
         }
 }
@@ -15870,11 +15869,11 @@ mod tests {
         snapshot.query[0] = Some(stats(false));
         let rows = trace.rows(&snapshot).unwrap();
         assert_eq!(rows[0].previous, Some(&older));
-        assert!(trace_change::row_change(&[], &rows[0]).is_changed());
+        assert!(trace_change::row_change(&[], None, &rows[0]).is_changed());
         snapshot.query[0] = Some(stats(true));
         let rows = trace.rows(&snapshot).unwrap();
         assert!(matches!(
-            trace_change::row_change(&[], &rows[0]),
+            trace_change::row_change(&[], None, &rows[0]),
             trace_change::Change::Unknown(_)
         ));
     }
@@ -15923,7 +15922,7 @@ mod tests {
         assert!(with_unknown.len() > 1);
         assert!(with_unknown.iter().all(|row| {
             !matches!(
-                trace_change::row_change(&dbc, row),
+                trace_change::row_change(&dbc, None, row),
                 trace_change::Change::Unchanged
             )
         }));

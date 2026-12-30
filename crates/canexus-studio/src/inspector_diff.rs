@@ -504,6 +504,10 @@ fn signals(ui: &mut egui::Ui, decoded: &[FrameSignals; 2], changes_only: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        trace_change::{reference_text, row_change},
+        trace_projection::TraceRow,
+    };
     use canexus_core::can::{CanFrameFlags, CanId};
     use canexus_core::dbc::signal::{DbcByteOrder, DbcSignalLayout, DbcSignedness};
 
@@ -650,6 +654,25 @@ mod tests {
             transfers: Some(collector.log()),
             ..ViewContext::default()
         };
+        let cell = |before: usize, after: usize| {
+            reference_text(&slots, view.transfers, &events[before], &events[after])
+        };
+        let change = |index: usize| {
+            let row = TraceRow::new(&events[index]);
+            row_change(&slots, view.transfers, &row).text()
+        };
+        assert_eq!(change(5), "Ninth 16\u{2192}80 rpm (\u{394}+64)");
+        assert_eq!(change(2), "Unknown: no complete message before this one");
+        for part in [0, 1, 3, 4, 9] {
+            assert_eq!(
+                change(part),
+                "Unknown: only the last frame of a message is compared"
+            );
+        }
+        assert_eq!(cell(1, 5), "Ninth 16\u{2192}80 rpm (\u{394}+64)");
+        assert_eq!([cell(1, 3), cell(1, 4)], ["\u{2014}", "\u{2014}"]);
+        assert_eq!([cell(1, 0), cell(1, 2)], ["Reference", "Reference"]);
+        assert_eq!([cell(1, 6), cell(1, 8)], ["Other message", "Other message"]);
         // Any frame of a message stands for all of it.
         for (before, after) in [(0, 5), (1, 3), (2, 4)] {
             let shown = texts(&events[before], &events[after], &view);
@@ -723,6 +746,18 @@ mod tests {
             ..ViewContext::default()
         };
         let shown = |before: usize, after: usize| texts(&events[before], &events[after], &view);
+        let cell = |before: usize, after: usize| {
+            reference_text(&[], view.transfers, &events[before], &events[after])
+        };
+        let answered = cell(1, 8);
+        assert_eq!(answered, "Byte 7 05\u{2192}06 (bits 0,1)");
+        for part in 4..8 {
+            assert_eq!(cell(1, part), "\u{2014}");
+        }
+        assert_eq!([cell(1, 0), cell(1, 3)], ["Reference", "Reference"]);
+        assert_eq!(cell(1, 10), "Other request");
+        assert_eq!(cell(1, 14), "Other message");
+        assert!(cell(10, 12).starts_with("Unknown: the data of this service"));
         // Any frame of the request or the answer stands for all of it.
         for (before, after) in [(0, 8), (3, 4), (2, 5)] {
             let shown = shown(before, after);
