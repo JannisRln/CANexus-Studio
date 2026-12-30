@@ -10,7 +10,7 @@ use crate::{
     project_pages,
     toolbar_icons::ToolbarIcon,
     value_scale::ValueScale,
-    xy_plot::{Pairing, XyPreferences},
+    xy_plot::{time_text, Pairing, XyPreferences},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -809,6 +809,8 @@ pub struct PlotState {
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
+    /// Time under the pointer in another plot.
+    pub(crate) shared_t: Option<f64>,
     measurement: Option<(f64, f64)>,
     data_generation: Option<u64>,
     pinned_t: Option<f64>,
@@ -847,6 +849,7 @@ impl Default for PlotState {
             overview_grab: None,
             view: None,
             cursor_t: None,
+            shared_t: None,
             measurement: None,
             data_generation: None,
             pinned_t: None,
@@ -880,6 +883,19 @@ impl PlotState {
     /// True once after the "+ Signal" button was pressed.
     pub(crate) fn take_add_request(&mut self) -> bool {
         std::mem::take(&mut self.add_requested)
+    }
+
+    /// Time shown for the pointer in this plot, for the other plots.
+    pub(crate) fn pointer_time(&self) -> Option<f64> {
+        self.cursor_t.map(|time| self.pinned_t.unwrap_or(time))
+    }
+
+    /// Time of the values in the legend, `None` for the latest ones.
+    fn shown_time(&self, view: (f64, f64)) -> Option<f64> {
+        let shared = self
+            .shared_t
+            .filter(|time| (view.0..=view.1).contains(time));
+        self.pinned_t.or(self.cursor_t).or(shared)
     }
 
     /// The signal whose drag out of the legend started since the last call.
@@ -1174,6 +1190,43 @@ pub struct LegendEntry {
     pub evicted: u64,
     /// Latest value freshness.
     pub freshness: Freshness,
+    /// How the shown value belongs to the cursor, `None` for the latest one.
+    at_cursor: Option<AtCursor>,
+}
+
+/// A value is held from its sample to the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AtCursor {
+    /// Time from the sample to the cursor.
+    age: f64,
+    /// Time from the cursor to the next sample.
+    next: Option<f64>,
+    /// Another sample was due before the cursor.
+    late: bool,
+}
+
+impl AtCursor {
+    fn new(state: &StoreState, series: &Series, sample: &Sample, cursor: f64) -> Self {
+        let samples = series.samples();
+        let next = samples.partition_point(|sample| sample.t <= cursor);
+        let age = cursor - sample.t;
+        Self {
+            age,
+            next: samples.get(next).map(|sample| sample.t - cursor),
+            late: age > state.update_deadline(&series.meta.key),
+        }
+    }
+
+    fn text(self) -> String {
+        let next = self.next.map_or_else(
+            || "no later one yet".to_owned(),
+            |next| format!("next one {} after it", time_text(next)),
+        );
+        format!(
+            "Value of the last sample, {} before the cursor; {next}",
+            time_text(self.age)
+        )
+    }
 }
 
 /// One plotted series: the same signal may arrive on several buses.
@@ -1433,6 +1486,9 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             ),
             sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
             timestamp: shown.map(|sample| (sample.observation.timestamp, sample.t)),
+            at_cursor: shown
+                .zip(cursor.filter(|_| plot.pinned_event.is_none()))
+                .map(|(sample, cursor)| AtCursor::new(state, series, sample, cursor)),
             samples: series.len(),
             invalid: series.invalid(),
             evicted: series.evicted(),
@@ -1488,6 +1544,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             } else {
                 Freshness::Unavailable
             },
+            at_cursor: None,
         });
     }
     let place = |key: &SignalKey| {
@@ -1721,10 +1778,9 @@ impl PlotState {
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
-            (
-                capture(state, self, self.pinned_t.or(self.cursor_t)),
-                data_extent(state, self),
-            )
+            let extent = data_extent(state, self);
+            let time = self.shown_time(self.resolve_view(extent));
+            (capture(state, self, time), extent)
         });
         let frame = captured.into_frame(width as usize);
         let window_text = format!("Window: {} s", format_value(frame.view.1 - frame.view.0));
@@ -1857,14 +1913,7 @@ impl PlotState {
                 self.active = Some(id);
             }
         }
-        paint(
-            ui,
-            plot,
-            outer,
-            &frame,
-            self,
-            self.pinned_t.or(self.cursor_t),
-        );
+        paint(ui, plot, outer, &frame, self, self.shown_time(frame.view));
         if let Some(PlotDrag::Area(start)) = &self.drag {
             if let Some(pos) = response.interact_pointer_pos() {
                 let area = Rect::from_two_pos(*start, pos).intersect(plot);
@@ -1957,8 +2006,9 @@ impl PlotState {
                     });
                 }
                 legend_cell(ui, LEGEND_COLUMN_WIDTH, |ui| {
-                    ui.weak("Value")
-                        .on_hover_text("At the pointer or pinned cursor, otherwise the latest");
+                    ui.weak("Value").on_hover_text(
+                        "At the pointer in any plot or at the pinned cursor, otherwise the latest",
+                    );
                 });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(title).weak()).truncate())
@@ -2020,6 +2070,9 @@ impl PlotState {
             if let Some((timestamp, time)) = entry.timestamp {
                 ui.weak(format!("Sample {} s", format_value(time)));
                 ui.weak(clock_text(timestamp));
+            }
+            if let Some(at) = entry.at_cursor {
+                ui.weak(at.text());
             }
             if entry.evicted > 0 {
                 ui.weak(format!("{} older samples evicted", entry.evicted));
@@ -2760,7 +2813,16 @@ fn legend_warning(entry: &LegendEntry, measuring: bool) -> Option<String> {
     if let Some(left_out) = left_out.filter(|_| measuring) {
         return Some(format!("Not measured: {}", left_out.reason()));
     }
+    // Whether values arrive now says nothing about an earlier one.
     match entry.freshness {
+        _ if entry.at_cursor.is_some() => {
+            reasons.extend(entry.at_cursor.filter(|at| at.late).map(|at| {
+                format!(
+                    "No sample here: the value is {} older than the cursor",
+                    time_text(at.age)
+                )
+            }));
+        }
         Freshness::Stale => reasons.push("Stale".to_owned()),
         // After a measurement was stopped that is expected.
         Freshness::Unavailable
@@ -3064,13 +3126,16 @@ fn paint(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
             stroke,
         );
-        painter.text(
-            Pos2::new(x + 4.0, plot.top() + 2.0),
-            Align2::LEFT_TOP,
-            format!("t = {t:.3} s"),
-            font,
-            visuals.text_color(),
-        );
+        let text = format!("t = {t:.3} s");
+        let text = painter.layout_no_wrap(text, font, visuals.text_color());
+        let right = x + 4.0 + text.size().x <= outer.right();
+        let left = if right {
+            x + 4.0
+        } else {
+            x - 4.0 - text.size().x
+        };
+        let at = Pos2::new(left, plot.top() + 2.0);
+        painter.galley(at, text, visuals.text_color());
     }
 }
 
@@ -3858,6 +3923,18 @@ mod tests {
                 id.get()
             )
         );
+        let at = frame.legend[0].at_cursor.unwrap();
+        assert!(!at.late && at.age >= 0.0 && at.next.is_some(), "{at:?}");
+        assert_eq!(legend_warning(&frame.legend[0], true), None);
+        // Behind the last sample its value is old, however fresh the signal is.
+        let frame = build_frame(&state, &plot, 50, Some(1000.0));
+        let late = legend_warning(&frame.legend[0], true).unwrap();
+        assert!(late.starts_with("No sample here: the value is "), "{late}");
+        assert!(frame.legend[0]
+            .at_cursor
+            .unwrap()
+            .text()
+            .ends_with("no later one yet"));
         // Without a cursor the latest value is shown; fresh data is not stale.
         let frame = build_frame(&state, &plot, 50, None);
         assert_eq!(frame.legend[0].readout, "9 %");

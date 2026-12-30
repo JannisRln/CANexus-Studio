@@ -22,6 +22,7 @@ REQ-TRACE-055, [DEV-DEC-165](DECISIONS.md). The widget **Frame Difference** (`bu
 - **Source** is the same choice as in the Inspector: the Trace of the last selection on the page, or a fixed one. So it moves with the selection, together with the Inspector.
 - The reference is set in the widget, in the row menu of the Trace or in the Inspector, and is the one of the column "vs Reference". In the Fixed view the selected message always shows its newest frame.
 - It shows sequence, time and the time between both, the bytes below each other, and the signals with both values and the difference. Changed values are bold and colored. Unchanged rows of bytes and unchanged signals are hidden until **Show unchanged** is on; the headings always give the number of changes.
+- Since 2026-12-30 a line below the bytes gives the changed bits as a mask, with old and new state of each bit in its tooltip; the tooltip of a signal value gives the raw value (REQ-TRACE-036, REQ-TRACE-037).
 - A signal that only one of the frames has, as with multiplexing, counts as changed; the reason is in the tooltip of the dash.
 - Frames of another source, channel, message, direction or format are not compared.
 - If both frames belong to messages of several frames, the whole messages are compared, no matter which of their frames is selected ([DEV-DEC-170](DECISIONS.md)):

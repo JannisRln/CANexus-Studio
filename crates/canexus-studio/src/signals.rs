@@ -701,6 +701,8 @@ struct ProjectGraphics {
     inputs: Vec<(Panel, XcpSignalKey)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
+    /// Plot under the pointer and the time there; the other plots show it too.
+    pointer: Option<(Panel, f64)>,
 }
 
 impl ProjectGraphics {
@@ -717,6 +719,10 @@ impl ProjectGraphics {
         {
             self.target = self.active.first().map(|(panel, _, _)| *panel);
         }
+        // A closed plot no longer says when the pointer leaves it.
+        self.pointer = self
+            .pointer
+            .filter(|(from, _)| self.active.iter().any(|(panel, _, _)| panel == from));
         if !self
             .navigation_target
             .is_some_and(|target| self.instances.iter().any(|view| view.panel == target))
@@ -3083,10 +3089,15 @@ impl SignalWorkspace {
         let mut add = false;
         let mut dragged = None;
         let mut reordered = false;
+        let mut pointer = None;
+        let shared = graphics
+            .pointer
+            .and_then(|(from, time)| (from != panel).then_some(time));
         let (removed, request) = if kind == DisplayKind::Xy {
             let keys = view.shown();
-            let actions = xy_plot::show(ui, hub, &keys, &mut view.xy, &mut view.plot);
+            let actions = xy_plot::show(ui, hub, &keys, &mut view.xy, &mut view.plot, shared);
             add = actions.add;
+            pointer = actions.pointer;
             dragged = actions.dragged;
             let first = actions.x.and_then(|key| view.resolved_bindings.get(&key));
             if let Some(at) =
@@ -3124,12 +3135,24 @@ impl SignalWorkspace {
         } else {
             view.plot.offers_add = true;
             view.plot.measuring = self.measuring;
+            view.plot.shared_t = shared;
             let removed = view.plot.show(ui, hub);
+            pointer = view.plot.pointer_time();
             add = view.plot.take_add_request();
             dragged = view.plot.take_dragged();
             view.update_display();
             (removed, view.plot.take_inspection(hub))
         };
+        let before = graphics.pointer;
+        if let Some(time) = pointer {
+            graphics.pointer = Some((panel, time));
+        } else if before.is_some_and(|(from, _)| from == panel) {
+            graphics.pointer = None;
+        }
+        if graphics.pointer != before {
+            // Plots drawn before this one, also in other windows.
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
         if let Some(binding) = dragged.and_then(|key| view.resolved_bindings.get(&key)) {
             egui::DragAndDrop::set_payload(
                 ui.ctx(),
@@ -4870,6 +4893,72 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         view.set_scale(&key, None);
         let (_, saved) = workspace.project_graphics_preferences().remove(0);
         assert!(saved.binding_display.is_empty());
+    }
+
+    #[test]
+    fn plots_show_the_time_under_the_pointer_of_another_plot() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("DriveMode");
+        let saved = workspace.plot_preferences();
+        let [first, second, xy] = [1, 2, 3].map(Panel::ProjectWidget);
+        let active = vec![
+            (first, "A".to_owned(), DisplayKind::Graphics),
+            (second, "B".to_owned(), DisplayKind::Graphics),
+            (xy, "XY".to_owned(), DisplayKind::Xy),
+        ];
+        workspace.install_project_graphics(
+            [first, second, xy]
+                .map(|panel| (panel, saved.clone()))
+                .to_vec(),
+            active.clone(),
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(50);
+        let ctx = egui::Context::default();
+        let frame = |workspace: &mut SignalWorkspace, pointer: egui::Pos2| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1500.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                for (index, panel) in [first, second, xy].into_iter().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let top = index as f32 * 500.0;
+                    let area =
+                        egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(900.0, 490.0));
+                    ui.scope_builder(egui::UiBuilder::new().id_salt(index).max_rect(area), |ui| {
+                        workspace.show_project_graphics(ui, panel);
+                    });
+                }
+            });
+            output.textures_delta.clear();
+            let times = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("t = ") => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            });
+            times.collect::<Vec<_>>()
+        };
+        let inside = egui::pos2(500.0, 250.0);
+        for _ in 0..3 {
+            frame(&mut workspace, inside);
+        }
+        let times = frame(&mut workspace, inside);
+        assert_eq!(times.len(), 3, "{times:?}");
+        assert!(times.iter().all(|time| *time == times[0]));
+        // Neither the closed plot nor one without the pointer keeps it.
+        let outside = egui::pos2(500.0, 495.0);
+        frame(&mut workspace, outside);
+        assert!(frame(&mut workspace, outside).is_empty());
+        frame(&mut workspace, inside);
+        workspace.update_project_graphics(active[1..].to_vec(), |_| true);
+        assert_eq!(workspace.project_graphics.as_ref().unwrap().pointer, None);
     }
 
     #[test]

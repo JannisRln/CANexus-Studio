@@ -842,8 +842,10 @@ impl StoreState {
         }
     }
 
-    /// Longest time between two updates of a signal in seconds.
-    fn update_deadline(&self, key: &SignalKey) -> f64 {
+    /// Longest time between two updates of a signal in seconds. An older value
+    /// is stale.
+    #[must_use]
+    pub fn update_deadline(&self, key: &SignalKey) -> f64 {
         if self.is_script(key) {
             // A script sets values when it wants to.
             return f64::INFINITY;
