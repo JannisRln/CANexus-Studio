@@ -794,7 +794,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         peak_bytes: 0,
     };
     if spec.related && spec.mode == TraceMode::Chronological {
-        let collector = Collector::new(&source.transfers);
+        let collector = Collector::new(&source.transfers, &spec.filters.xcp);
         // Without a message of several frames there is nothing to add.
         if !collector.is_empty() {
             scanner.whole.collector = Some(collector);

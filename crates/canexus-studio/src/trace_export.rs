@@ -1191,7 +1191,7 @@ fn write_part(
             .filter
             .as_ref()
             .filter(|filter| filter.related)
-            .map(|filter| Collector::new(&filter.transfers))
+            .map(|filter| Collector::new(&filter.transfers, &filter.filters.xcp))
             .filter(|collector| !collector.is_empty()),
         related: Related::default(),
         scanned: 0,

@@ -346,7 +346,14 @@ impl TransferLog {
     /// Changes when frames that are already stored turn out to belong
     /// together.
     pub(crate) fn relations_revision(&self) -> u64 {
-        self.links().added.wrapping_add(self.uds.published())
+        [
+            self.uds.published(),
+            self.canopen.revision(),
+            self.canopen.sdo_revision(),
+            self.xcp.answered(),
+        ]
+        .into_iter()
+        .fold(self.links().added, u64::wrapping_add)
     }
 
     /// The next transfers have no known transfer before them.
