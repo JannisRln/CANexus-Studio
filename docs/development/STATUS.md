@@ -1,10 +1,13 @@
 # Implementation status
 
-## DEV-032 — Measurement cursors for all plots (2026-12-30)
+## DEV-032/025 — Measurement cursors for all plots, changes of diagnostic messages and in filtered Trace views (2026-12-30)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the cursors A and B in `signals.rs` and `plot.rs`. REQ-WORK-006.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the cursors A and B in `signals.rs` and `plot.rs`; `uds_frames.rs` (new), `trace_change.rs`, `trace_style.rs`, `trace_query.rs`, `capture.rs` in `canexus-plugin-uds`. REQ-WORK-006, REQ-TRACE-069.
 - Added: [In all plots](DEV-032-signal-explorer-plot.md#one-time-in-all-plots-2026-12-30) makes the cursors A and B the same in all Graphics widgets.
-- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): two Graphics widgets measure at the same A and B, dragged in the second one. Not checked: native Windows use.
+- Fixed: the Trace colored the bytes of a diagnostic frame as changed because it compared them with another part of the message. It now [compares the same place in the last answer to the same request](DEV-025-semantic-trace.md#changes-of-diagnostic-messages-and-in-filtered-views-2026-12-30).
+- Fixed: the Change column of a chronological view with a filter, also with XCP hidden, always said that there was no frame before.
+- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): two Graphics widgets measure at the same A and B, dragged in the second one; a recording with the same UDS read twice, whose answers differ in one byte, with and without XCP hidden. Not checked: native Windows use, a measurement with hardware.
+- Remaining for REQ-TRACE-069: ISO-TP messages of other protocols still compare single frames.
 
 ## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 

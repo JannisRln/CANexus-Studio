@@ -9,7 +9,7 @@
 //! are information, not alarms.
 
 use canexus_core::{can::CanFrame, event::Observed};
-use canexus_plugin_uds::Exchange;
+use canexus_plugin_uds::{Exchange, Messages};
 
 use crate::{
     dbc_library::DbcSlot,
@@ -17,6 +17,7 @@ use crate::{
     plot::format_value,
     trace_projection::same_identity,
     trace_signals::{decode_frame, decode_transfer, FrameSignals, SignalEntry, SignalValue},
+    uds_frames,
 };
 
 /// Most changes listed in one cell; the rest are counted.
@@ -27,6 +28,7 @@ const MAX_COMPARED: usize = 64;
 const REFERENCE: &str = "Reference";
 /// Cell of a frame that cannot be compared with the reference.
 pub(crate) const OTHER_MESSAGE: &str = "Other message";
+const NOT_KEPT: &str = "the data of this service is not kept";
 /// Why a message of several frames has no comparison.
 pub(crate) const NO_PREVIOUS_MESSAGE: &str = "no complete message before this one";
 /// Cell of a frame whose message is compared at its last frame.
@@ -80,7 +82,8 @@ impl Change {
 /// Change of a Fixed row since its previous occurrence; unavailable history
 /// between the two makes it Unknown rather than a comparison across the gap.
 /// A J1939 message of several frames is compared at its last frame with the
-/// same message before it.
+/// same message before it, a diagnostic answer with the last one to the same
+/// request.
 pub(crate) fn row_change(
     slots: &[DbcSlot],
     transfers: Option<&TransferLog>,
@@ -96,6 +99,18 @@ pub(crate) fn row_change(
         let decoded =
             [before, after].map(|data| decode_transfer(slots, &transfer, data, MAX_COMPARED));
         return decoded_change(decoded, before, after);
+    }
+    if uds_frames::transports_diagnostics(transfers, row.event) {
+        let Some((after, before)) = uds_frames::completed(transfers, row.event) else {
+            return Change::Unknown("the answer is compared at its last frame".to_owned());
+        };
+        let Some(after) = &after.messages else {
+            return Change::Unknown(NOT_KEPT.to_owned());
+        };
+        return match before.as_ref().and_then(|before| before.messages.as_ref()) {
+            Some(before) => answer_change(before, after),
+            None => Change::Unknown("the same request was not sent before".to_owned()),
+        };
     }
     if row.previous.is_some() && row.gap_since_previous {
         return Change::Unknown("history gap since the previous occurrence".to_owned());
@@ -263,16 +278,26 @@ fn exchange_text(old: &Exchange, new: &Exchange) -> String {
         return OTHER_REQUEST.to_owned();
     }
     let (Some(before), Some(after)) = (&old.messages, &new.messages) else {
-        return Change::Unknown("the data of this service is not kept".to_owned()).text();
+        return Change::Unknown(NOT_KEPT.to_owned()).text();
     };
     if before.request != after.request {
         return OTHER_REQUEST.to_owned();
     }
+    answer_change(before, after).text()
+}
+
+/// Difference of the answers to the same request.
+fn answer_change(before: &Messages, after: &Messages) -> Change {
+    let changed = |text: &str| Change::Changed {
+        listed: vec![text.to_owned()],
+        more: 0,
+        unknown: 0,
+    };
     match (&before.response, &after.response) {
-        (Some(before), Some(after)) => payload_change(before, after).text(),
-        (None, None) => Change::Unchanged.text(),
-        (None, Some(_)) => "Answer instead of none".to_owned(),
-        (Some(_), None) => "No answer".to_owned(),
+        (Some(before), Some(after)) => payload_change(before, after),
+        (None, None) => Change::Unchanged,
+        (None, Some(_)) => changed("Answer instead of none"),
+        (Some(_), None) => changed("No answer"),
     }
 }
 

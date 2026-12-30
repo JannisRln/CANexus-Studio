@@ -3695,6 +3695,7 @@ pub(super) mod tests {
                 controls: &controls,
                 mode,
                 delta_visible: false,
+                change_visible: false,
                 dbc: &[],
                 follow_tail: false,
                 frozen: false,

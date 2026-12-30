@@ -110,6 +110,7 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod uds_frames;
 mod uds_live;
 use canexus_plugin_uds::capture as uds_capture;
 mod value_scale;
@@ -476,10 +477,14 @@ impl Trace {
     /// views define their own columns, so the Classic layout alone does not
     /// decide it.
     fn delta_drawn(&self) -> bool {
+        self.draws(Column::Delta)
+    }
+
+    fn draws(&self, wanted: Column) -> bool {
         let provider = self.provider_view().and_then(Result::ok);
         self.drawn_columns(provider.as_ref(), self.mode)
             .iter()
-            .any(|(column, _, _)| *column == Column::Delta)
+            .any(|(column, _, _)| *column == wanted)
     }
 
     /// Profile whose row semantics apply: a plugin view uses the semantic
@@ -11144,6 +11149,7 @@ impl eframe::App for App {
                 controls,
                 mode,
                 delta_visible: trace.delta_drawn(),
+                change_visible: trace.draws(Column::Change),
                 dbc: dbc_slots,
                 follow_tail: mode == TraceMode::Chronological
                     && controls.follow
