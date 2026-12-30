@@ -7,7 +7,7 @@
 - Changed: Graphics says [how old a value is at the cursor](DEV-032-signal-explorer-plot.md#values-at-the-cursor-2026-12-30) and warns where samples are missing. Before, the warning told only whether values arrive now.
 - Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) names the changed bits and the raw values of the signals.
 - Fixed: the time beside the cursor was cut at the right edge.
-- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): the pointer in Graphics marks the points of an XY Plot beside it, and a point of the XY Plot moves the cursor and the values of Graphics; a cursor inside and behind the data; changed bits of two frames. Not checked: plots in separate windows, native Windows use.
+- Evidence (Linux, local): Clippy; 3849 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): the pointer in Graphics marks the points of an XY Plot beside it, and a point of the XY Plot moves the cursor and the values of Graphics; a cursor inside and behind the data; changed bits of two frames. Not checked: plots in separate windows, native Windows use.
 - Remaining for REQ-WORK-006: the measurement cursors A and B in several plots.
 
 ## DEV-032 — XY Plot, bars and thresholds in the Numeric Display (2026-12-30)
