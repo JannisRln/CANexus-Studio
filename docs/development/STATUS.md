@@ -2,16 +2,16 @@
 
 ## DEV-032/025 — Measurement cursors for all plots, changes of diagnostic messages and in filtered Trace views (2026-12-30)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `MAIN`; PR #NUMBER. Owned scope: the cursors A and B in `signals.rs` and `plot.rs`; `uds_frames.rs` (new), `trace_change.rs`, `trace_style.rs`, `trace_query.rs`, `capture.rs` in `canexus-plugin-uds`. REQ-WORK-006, REQ-TRACE-069.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `a6fbee29`; PR #686. Owned scope: the cursors A and B in `signals.rs` and `plot.rs`; `uds_frames.rs` (new), `trace_change.rs`, `trace_style.rs`, `trace_query.rs`, `capture.rs` in `canexus-plugin-uds`. REQ-WORK-006, REQ-TRACE-069.
 - Added: [In all plots](DEV-032-signal-explorer-plot.md#one-time-in-all-plots-2026-12-30) makes the cursors A and B the same in all Graphics widgets.
 - Fixed: the Trace colored the bytes of a diagnostic frame as changed because it compared them with another part of the message. It now [compares the same place in the last answer to the same request](DEV-025-semantic-trace.md#changes-of-diagnostic-messages-and-in-filtered-views-2026-12-30).
 - Fixed: the Change column of a chronological view with a filter, also with XCP hidden, always said that there was no frame before.
-- Evidence (Linux, local): Clippy; COUNT workspace tests passed, 86 ignored; X11TESTS. In the running app (Xvfb, dark): two Graphics widgets measure at the same A and B, dragged in the second one; a recording with the same UDS read twice, whose answers differ in one byte, with and without XCP hidden. Not checked: native Windows use, a measurement with hardware.
+- Evidence (Linux, local): Clippy; 3853 workspace tests passed, 86 ignored; eight X11 workflow tests of the desktop job with a release build. In the running app (Xvfb, dark): two Graphics widgets measure at the same A and B, dragged in the second one; a recording with the same UDS read twice, whose answers differ in one byte, with and without XCP hidden. Not checked: native Windows use, a measurement with hardware.
 - Remaining for REQ-TRACE-069: ISO-TP messages of other protocols still compare single frames.
 
 ## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 
-- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `232954ec`; PR #685. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`; `inspector_diff.rs`. REQ-WORK-006 (partial), REQ-VIEW-007, REQ-TRACE-036, REQ-TRACE-037.
+- In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `232954ec`; PR #685, merged as `a6fbee29` with 10 of 10 checks passed on `d029ffc5`. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`; `inspector_diff.rs`. REQ-WORK-006 (partial), REQ-VIEW-007, REQ-TRACE-036, REQ-TRACE-037.
 - Added: [all visible plots show the time under the pointer of one of them](DEV-032-signal-explorer-plot.md#one-time-in-all-plots-2026-12-30); the XY Plot marks its points of that time and gives the time of the point under the pointer.
 - Changed: Graphics says [how old a value is at the cursor](DEV-032-signal-explorer-plot.md#values-at-the-cursor-2026-12-30) and warns where samples are missing. Before, the warning told only whether values arrive now.
 - Added: [Frame Difference](DEV-025-inspector-selection-drops.md#frame-difference-2026-12-29) names the changed bits and the raw values of the signals.
