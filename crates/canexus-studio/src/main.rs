@@ -112,6 +112,7 @@ mod trigger_panel;
 mod tx_service;
 mod uds_live;
 use canexus_plugin_uds::capture as uds_capture;
+mod value_scale;
 mod value_table;
 mod vehicle_sim;
 mod virtual_xcp;

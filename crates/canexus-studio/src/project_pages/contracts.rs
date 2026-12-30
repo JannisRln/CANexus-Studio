@@ -55,6 +55,7 @@ const PLOT: &[Setting<'static>] = &[
     Setting::project("lanes", Shape::Value, "Lanes"),
     Setting::project("numeric_precision", Shape::Value, "Precision"),
     Setting::project("bindings", Shape::Sequence, "Signals"),
+    Setting::personal("bars", "Bars"),
     Setting::personal("follow", "Time range"),
     Setting::personal("follow_window", "Time range"),
     Setting::personal("legend", "Legend"),

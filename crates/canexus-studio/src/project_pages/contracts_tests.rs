@@ -142,7 +142,10 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
     });
     let changes = vec![
         set("lanes", json!("lanes")),
-        set("bindings.0.display", json!({"hidden": true})),
+        set(
+            "bindings.0.display",
+            json!({"hidden": true, "scale": {"from": 0.0, "to": 9.0, "warning_above": 7.0}}),
+        ),
         set("bindings.2.display", json!({"y_range": [0.0, 5.0]})),
         remove("bindings", "d", json!({"signal": "d"})),
         add("bindings", "e", signal(5, "e")),
@@ -151,6 +154,7 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
         set("legend", json!("right")),
         set("legend_columns", json!(["mean"])),
         set("overview", json!(false)),
+        set("bars", json!(true)),
     ];
     (base, changes)
 }

@@ -60,6 +60,7 @@ use crate::{
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
     trigger_model::ValueSignal,
+    value_scale::ValueScale,
     Panel,
 };
 
@@ -582,6 +583,7 @@ struct GraphicsInstance {
     unresolved: Vec<SignalBinding>,
     drop_notice: Option<(StatusKind, String)>,
     numeric_precision: Option<usize>,
+    bars: bool,
     display: HashMap<SignalBinding, SignalDisplay>,
     resolved_bindings: HashMap<SignalKey, SignalBinding>,
 }
@@ -607,6 +609,7 @@ impl GraphicsInstance {
             unresolved: Vec::new(),
             drop_notice: None,
             numeric_precision: preferences.numeric_precision,
+            bars: preferences.bars,
             display,
             resolved_bindings: HashMap::new(),
         }
@@ -624,6 +627,7 @@ impl GraphicsInstance {
         let mut preferences = self.plot.preferences();
         preferences.bindings.clone_from(&self.bindings);
         preferences.numeric_precision = self.numeric_precision;
+        preferences.bars = self.bars;
         preferences.binding_display = self
             .bindings
             .iter()
@@ -642,12 +646,36 @@ impl GraphicsInstance {
     /// Records changes made by the renderer using its already-resolved binding map.
     fn update_display(&mut self) {
         for (key, binding) in &self.resolved_bindings {
-            let settings = self.plot.display_settings(key);
+            let settings = SignalDisplay {
+                // Only the Numeric Display has it.
+                scale: self.display.get(binding).and_then(|known| known.scale),
+                ..self.plot.display_settings(key)
+            };
             if settings == SignalDisplay::default() {
                 self.display.remove(binding);
             } else if self.display.get(binding) != Some(&settings) {
                 self.display.insert(binding.clone(), settings);
             }
+        }
+    }
+
+    /// Scales of the resolved signals, for the table.
+    fn scales(&self) -> HashMap<SignalKey, ValueScale> {
+        self.resolved_bindings
+            .iter()
+            .filter_map(|(key, binding)| Some((key.clone(), self.display.get(binding)?.scale?)))
+            .collect()
+    }
+
+    /// Takes over the scale the user gave a signal, or removes it.
+    fn set_scale(&mut self, key: &SignalKey, scale: Option<ValueScale>) {
+        let Some(binding) = self.resolved_bindings.get(key) else {
+            return;
+        };
+        let settings = self.display.entry(binding.clone()).or_default();
+        settings.scale = scale;
+        if *settings == SignalDisplay::default() {
+            self.display.remove(binding);
         }
     }
 }
@@ -3043,17 +3071,29 @@ impl SignalWorkspace {
         let mut dragged = None;
         let (removed, request) = if !kind.is_plot() {
             let keys = view.shown();
-            crate::value_table::show(
+            let mut look = crate::value_table::Look {
+                precision: view.numeric_precision,
+                bars: view.bars,
+                scales: view.scales(),
+                changed: None,
+            };
+            let shown = crate::value_table::show(
                 ui,
                 kind,
                 hub,
                 &keys,
                 self.library.slots(),
                 self.measuring,
-                &mut view.numeric_precision,
+                &mut look,
                 &mut add,
                 &mut dragged,
-            )
+            );
+            view.numeric_precision = look.precision;
+            view.bars = look.bars;
+            if let Some((key, scale)) = look.changed {
+                view.set_scale(&key, scale);
+            }
+            shown
         } else {
             view.plot.offers_add = true;
             view.plot.measuring = self.measuring;
@@ -4143,6 +4183,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-5.0, 100.0)),
+            scale: None,
         };
         graphics.instances[0]
             .plot
@@ -4741,6 +4782,69 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
     }
 
     #[test]
+    fn a_numeric_display_shows_bars_with_the_scale_of_each_signal() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let mut saved = workspace.plot_preferences();
+        saved.bars = true;
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, saved)],
+            vec![(panel, "Values".into(), DisplayKind::Numeric)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(5);
+        let texts = |workspace: &mut SignalWorkspace| {
+            let ctx = egui::Context::default();
+            let mut texts = String::new();
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                workspace.show_project_graphics(ui, panel);
+            });
+            output.textures_delta.clear();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    texts.push_str(text.galley.text());
+                    texts.push('\n');
+                }
+            }
+            texts
+        };
+        // The database has a range, so nothing is missing.
+        let shown = texts(&mut workspace);
+        assert!(
+            shown.contains("Bar\n") && !shown.contains("no scale"),
+            "{shown}"
+        );
+        let view = &mut workspace.project_graphics.as_mut().unwrap().instances[0];
+        let key = view.shown().remove(0);
+        let scale = ValueScale {
+            from: -10.0,
+            to: 100.0,
+            error_below: None,
+            warning_below: None,
+            warning_above: None,
+            error_above: Some(-5.0),
+        };
+        view.set_scale(&key, Some(scale));
+        let shown = texts(&mut workspace);
+        assert!(shown.contains("Above -5"), "{shown}");
+        let (_, saved) = workspace.project_graphics_preferences().remove(0);
+        assert!(saved.bars && saved.valid());
+        assert_eq!(saved.binding_display[0].settings.scale, Some(scale));
+        let view = &mut workspace.project_graphics.as_mut().unwrap().instances[0];
+        view.set_scale(&key, None);
+        let (_, saved) = workspace.project_graphics_preferences().remove(0);
+        assert!(saved.binding_display.is_empty());
+    }
+
+    #[test]
     fn dragged_signal_moves_or_copies_with_its_display_settings() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
@@ -4767,6 +4871,14 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((0.0, 50.0)),
+            scale: Some(ValueScale {
+                from: 0.0,
+                to: 100.0,
+                error_below: None,
+                warning_below: None,
+                warning_above: Some(1.0),
+                error_above: None,
+            }),
         };
         let graphics = workspace.project_graphics.as_mut().unwrap();
         graphics.instances[0]
@@ -5098,6 +5210,7 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-1.0, 101.0)),
+            scale: None,
         };
         original.plot.set_display_settings(&key, settings);
         let saved = original.plot_preferences();

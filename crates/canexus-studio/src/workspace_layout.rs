@@ -1532,11 +1532,13 @@ mod tests {
             legend_columns: vec![crate::plot::LegendColumn::Mean],
             overview: false,
             numeric_precision: Some(4),
+            bars: true,
             binding_display: vec![crate::plot::BindingDisplay {
                 binding_index: 0,
                 settings: crate::plot::SignalDisplay {
                     hidden: true,
                     y_range: Some((-5.0, 100.0)),
+                    scale: None,
                 },
             }],
             bindings: vec![crate::plot::SignalBinding::Dbc(

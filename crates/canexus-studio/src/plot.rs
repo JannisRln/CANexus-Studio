@@ -6,7 +6,7 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::{project_pages, toolbar_icons::ToolbarIcon};
+use crate::{project_pages, toolbar_icons::ToolbarIcon, value_scale::ValueScale};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -503,11 +503,15 @@ pub(crate) struct SignalDisplay {
     pub(crate) hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) y_range: Option<(f64, f64)>,
+    /// Bar and thresholds in a Numeric Display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scale: Option<ValueScale>,
 }
 
 impl SignalDisplay {
     fn valid(self) -> bool {
         self.y_range.is_none_or(|(lo, hi)| valid_y_range(lo, hi))
+            && self.scale.is_none_or(ValueScale::valid)
     }
 }
 
@@ -554,6 +558,8 @@ struct StoredPlot {
     overview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     numeric_precision: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bars: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<StoredBinding>,
 }
@@ -581,6 +587,7 @@ impl From<PlotPreferences> for StoredPlot {
             legend_columns: value.legend_columns,
             overview: value.overview,
             numeric_precision: value.numeric_precision,
+            bars: value.bars,
             bindings,
         }
     }
@@ -607,6 +614,7 @@ impl From<StoredPlot> for PlotPreferences {
             legend_columns: value.legend_columns,
             overview: value.overview,
             numeric_precision: value.numeric_precision,
+            bars: value.bars,
             bindings: value
                 .bindings
                 .into_iter()
@@ -631,6 +639,8 @@ pub(crate) struct PlotPreferences {
     pub(crate) overview: bool,
     /// Decimal precision for Numeric Display; absent means automatic formatting.
     pub(crate) numeric_precision: Option<usize>,
+    /// Shows a bar beside each value of a Numeric Display.
+    pub(crate) bars: bool,
     pub(crate) bindings: Vec<SignalBinding>,
     pub(crate) binding_display: Vec<BindingDisplay>,
 }
@@ -645,6 +655,7 @@ impl Default for PlotPreferences {
             legend_columns: Vec::new(),
             overview: true,
             numeric_precision: None,
+            bars: false,
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -870,6 +881,7 @@ impl PlotState {
         SignalDisplay {
             hidden: self.hidden.contains(key),
             y_range: self.manual_y.get(key).copied(),
+            scale: None,
         }
     }
 
@@ -920,6 +932,7 @@ impl PlotState {
             legend_columns: self.legend_columns.clone(),
             overview: self.show_overview,
             numeric_precision: None,
+            bars: false,
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -3942,6 +3955,14 @@ mod tests {
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-5.0, 100.0)),
+            scale: Some(ValueScale {
+                from: 0.0,
+                to: 200.0,
+                error_below: None,
+                warning_below: None,
+                warning_above: Some(130.0),
+                error_above: Some(180.0),
+            }),
         };
         let preferences = PlotPreferences {
             bindings: vec![signal("Speed"), signal("Torque")],
@@ -3979,6 +4000,7 @@ mod tests {
             legend_columns: vec![LegendColumn::Mean],
             overview: false,
             numeric_precision: None,
+            bars: false,
             bindings: Vec::new(),
             binding_display: Vec::new(),
         };
