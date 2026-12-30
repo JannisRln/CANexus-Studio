@@ -51,6 +51,25 @@ fn byte_label(byte: Option<u8>) -> String {
     byte.map_or_else(|| NONE.to_owned(), |value| format!("{value:02X}"))
 }
 
+/// Bits that differ between two bytes, as a mask and in words. `None` if they
+/// are equal or one of the frames has no such byte.
+fn changed_bits(before: Option<u8>, after: Option<u8>) -> Option<(String, String)> {
+    let (before, after) = (before?, after?);
+    let mask = before ^ after;
+    if mask == 0 {
+        return None;
+    }
+    let bit = |byte: u8, bit: u32| (byte >> bit) & 1;
+    let bits = (0..u8::BITS).filter(|&index| bit(mask, index) == 1);
+    let lines: Vec<_> = bits
+        .map(|index| {
+            let (old, new) = (bit(before, index), bit(after, index));
+            format!("Bit {index}: {old} → {new}")
+        })
+        .collect();
+    Some((format!("{mask:02X}"), lines.join("\n")))
+}
+
 fn difference(before: f64, after: f64) -> Option<f64> {
     let delta = after - before;
     (before.is_finite() && after.is_finite() && delta.is_finite()).then_some(delta)
@@ -63,6 +82,8 @@ struct SignalRow {
     unit: String,
     /// Value in the reference and in the frame, or why there is none.
     values: [Result<String, String>; 2],
+    /// The value on the bus, before factor, offset and value table.
+    raw: [Option<String>; 2],
     difference: Option<f64>,
     changed: bool,
 }
@@ -96,7 +117,12 @@ fn signal_rows(before: &[SignalEntry], after: &[SignalEntry]) -> Vec<SignalRow> 
         };
         let numbers = [value(&both[0]), value(&both[1])];
         let raw = |index: usize| numbers[index].as_ref().map(|(_, raw)| raw);
+        let raw_text = |entry: &Option<SignalEntry>| {
+            let value = entry.as_ref()?.outcome.as_ref().ok()?;
+            Some(format!("Raw value {} ({})", value.raw, value.raw_hex))
+        };
         rows.push(SignalRow {
+            raw: [raw_text(&both[0]), raw_text(&both[1])],
             name: entry.name.clone(),
             unit: entry.unit.clone(),
             values: [text(&both[0]), text(&both[1])],
@@ -426,6 +452,21 @@ fn bytes(ui: &mut egui::Ui, name: &str, before: &[u8], after: &[u8], changes_onl
                 }
                 ui.end_row();
             }
+            let bits: Vec<_> = row
+                .map(|index| changed_bits(before.get(index).copied(), after.get(index).copied()))
+                .collect();
+            if bits.iter().any(Option::is_some) {
+                ui.label("Changed bits")
+                    .on_hover_text("Mask of the bits that differ, bit 0 is the lowest one");
+                for bits in bits {
+                    let (mask, lines) = bits.unwrap_or_default();
+                    let mask = ui.monospace(mask);
+                    if !lines.is_empty() {
+                        mask.on_hover_text(lines);
+                    }
+                }
+                ui.end_row();
+            }
         });
     }
     let rest = rows.count();
@@ -472,11 +513,12 @@ fn signals(ui: &mut egui::Ui, decoded: &[FrameSignals; 2], changes_only: bool) {
             ui.end_row();
             for row in shown() {
                 ui.label(&row.name);
-                for value in &row.values {
+                for (value, raw) in row.values.iter().zip(&row.raw) {
                     match value {
                         Ok(value) => {
                             let text = emphasized(ui, value, row.changed);
-                            ds::table_right(ui, |ui| ui.label(text));
+                            let hint = raw.as_deref().unwrap_or_default();
+                            ds::table_right(ui, |ui| ui.label(text).on_hover_text(hint));
                         }
                         Err(reason) => {
                             ds::table_number(ui, NONE).on_hover_text(reason);
@@ -540,6 +582,15 @@ mod tests {
     }
 
     #[test]
+    fn changed_bits_are_named_only_for_bytes_both_frames_have() {
+        let (mask, lines) = changed_bits(Some(0b0001_0011), Some(0b0001_1010)).unwrap();
+        assert_eq!(mask, "09");
+        assert_eq!(lines, "Bit 0: 1 → 0\nBit 3: 0 → 1");
+        assert_eq!(changed_bits(Some(1), Some(1)), None);
+        assert_eq!(changed_bits(None, Some(1)), None);
+    }
+
+    #[test]
     fn physical_difference_preserves_sign_and_rejects_nonfinite_results() {
         assert_eq!(difference(12.5, 10.0), Some(-2.5));
         assert_eq!(difference(1.0, 1.0), Some(0.0));
@@ -589,6 +640,8 @@ mod tests {
         ];
         assert_eq!(names, expected);
         assert_eq!(rows[0].difference, Some(2.5));
+        assert_eq!(rows[0].raw[1], Some("Raw value 12.5 ()".to_owned()));
+        assert_eq!(rows[2].raw[0], None);
         assert_eq!(rows[1].values[1], Ok("1 (First)".to_owned()));
         assert_eq!(rows[2].values[0], Err("Not in this message".to_owned()));
         assert_eq!(rows[3].values[1], Err("payload too short".to_owned()));
