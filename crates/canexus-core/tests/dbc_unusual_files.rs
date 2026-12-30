@@ -251,3 +251,23 @@ fn what_makes_the_rest_unreadable_still_aborts() {
         assert_eq!((error.line, error.kind), (3, kind), "{statement}");
     }
 }
+
+#[test]
+fn exact_integer_labels_do_not_round_or_underflow() {
+    let parsed = import(&format!(
+        r#"{GOOD}VAL_ 1 X 1.0000000000000001 "wrong" 1e-9999 "underflow" 2.50e1 "valid" ;
+"#
+    ));
+    let table = &message(&parsed, 1).signals[0].value_table;
+    assert_eq!(
+        table
+            .iter()
+            .map(|e| (e.raw, e.label.as_str()))
+            .collect::<Vec<_>>(),
+        [(25, "valid")]
+    );
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.kind == DbcDiagnosticKind::UnsupportedValue));
+}

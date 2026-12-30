@@ -1413,18 +1413,12 @@ fn parse_value_entries(tokens: &[String]) -> Result<(Vec<(i64, String)>, usize),
         if label.len() > MAX_LABEL_BYTES {
             return Err(Soft::Limit);
         }
-        // Some tools write whole numbers as 1.0 or 1e0. Beyond 2^53 such a
-        // number would not be exact.
-        let exact = 9_007_199_254_740_992.0;
-        let raw = match (pair[0].parse::<i64>(), pair[0].parse::<f64>()) {
-            (Ok(raw), _) => Some(raw),
-            (_, Ok(value)) if value.fract() == 0.0 && value.abs() < exact => Some(value as i64),
-            (_, Ok(value)) if value.is_finite() => None,
-            _ => return Err(Soft::Syntax(DbcImportErrorKind::InvalidValueTable)),
-        };
-        match raw {
-            Some(raw) => entries.push((raw, label)),
-            None => unsupported += 1,
+        if let Some(raw) = super::decimal_integer(&pair[0]) {
+            entries.push((raw, label));
+        } else if pair[0].parse::<f64>().is_ok_and(f64::is_finite) {
+            unsupported += 1;
+        } else {
+            return Err(Soft::Syntax(DbcImportErrorKind::InvalidValueTable));
         }
     }
     Ok((entries, unsupported))

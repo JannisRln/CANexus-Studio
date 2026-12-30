@@ -339,3 +339,23 @@ fn start_values_are_raw_and_become_physical() {
         assert_eq!(values(attributes), [None; 5], "{attributes}");
     }
 }
+
+#[test]
+fn integer_attributes_do_not_round_fractional_cycle_times() {
+    let source = format!(
+        r#"{BASE}BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_ "GenMsgCycleTime" BO_ 256 10.0000000000000001;
+BA_ "GenMsgCycleTime" BO_ 512 1250e-2;
+BA_ "GenMsgCycleTime" BO_ 512 1250e-1;
+"#
+    );
+    let parsed = import(&source);
+    assert_eq!(kinds(&parsed), vec![DbcDiagnosticKind::InvalidAttribute; 2]);
+    assert!(!parsed.metadata[&std_id(256)]
+        .attributes
+        .contains_key("GenMsgCycleTime"));
+    assert_eq!(
+        parsed.metadata[&std_id(512)].attributes["GenMsgCycleTime"],
+        DbcAttributeValue::Int(125)
+    );
+}
