@@ -61,6 +61,7 @@ use crate::{
     trace_filter_ui::DragPayload,
     trigger_model::ValueSignal,
     value_scale::ValueScale,
+    xy_plot::{self, XyState},
     Panel,
 };
 
@@ -557,11 +558,19 @@ pub(crate) enum DisplayKind {
     Numeric,
     /// Values of ECU variables with drafts and explicit writes.
     Calibration,
+    /// Signals over the first one.
+    Xy,
 }
 
 impl DisplayKind {
+    /// Whether it draws curves over time.
     pub(crate) fn is_plot(self) -> bool {
         self == Self::Graphics
+    }
+
+    /// Whether it shows more than the latest value.
+    fn needs_history(self) -> bool {
+        matches!(self, Self::Graphics | Self::Xy)
     }
 
     /// Name of the widget type in menus.
@@ -570,6 +579,7 @@ impl DisplayKind {
             Self::Graphics => "Graphics",
             Self::Numeric => "Numeric",
             Self::Calibration => "Calibration",
+            Self::Xy => "XY Plot",
         }
     }
 }
@@ -584,6 +594,7 @@ struct GraphicsInstance {
     drop_notice: Option<(StatusKind, String)>,
     numeric_precision: Option<usize>,
     bars: bool,
+    xy: XyState,
     display: HashMap<SignalBinding, SignalDisplay>,
     resolved_bindings: HashMap<SignalKey, SignalBinding>,
 }
@@ -610,6 +621,7 @@ impl GraphicsInstance {
             drop_notice: None,
             numeric_precision: preferences.numeric_precision,
             bars: preferences.bars,
+            xy: XyState::new(preferences.xy),
             display,
             resolved_bindings: HashMap::new(),
         }
@@ -628,6 +640,7 @@ impl GraphicsInstance {
         preferences.bindings.clone_from(&self.bindings);
         preferences.numeric_precision = self.numeric_precision;
         preferences.bars = self.bars;
+        preferences.xy = self.xy.preferences;
         preferences.binding_display = self
             .bindings
             .iter()
@@ -818,7 +831,7 @@ impl ProjectGraphics {
             let delivery = if self
                 .active
                 .iter()
-                .any(|(panel, _, kind)| *panel == view.panel && !kind.is_plot())
+                .any(|(panel, _, kind)| *panel == view.panel && !kind.needs_history())
             {
                 DeliveryMode::Latest
             } else {
@@ -3069,7 +3082,21 @@ impl SignalWorkspace {
         };
         let mut add = false;
         let mut dragged = None;
-        let (removed, request) = if !kind.is_plot() {
+        let mut reordered = false;
+        let (removed, request) = if kind == DisplayKind::Xy {
+            let keys = view.shown();
+            let actions = xy_plot::show(ui, hub, &keys, &mut view.xy, &mut view.plot);
+            add = actions.add;
+            dragged = actions.dragged;
+            let first = actions.x.and_then(|key| view.resolved_bindings.get(&key));
+            if let Some(at) =
+                first.and_then(|first| view.bindings.iter().position(|one| one == first))
+            {
+                view.bindings[..=at].rotate_right(1);
+                reordered = true;
+            }
+            (actions.removed, actions.inspect)
+        } else if !kind.is_plot() {
             let keys = view.shown();
             let mut look = crate::value_table::Look {
                 precision: view.numeric_precision,
@@ -3112,10 +3139,11 @@ impl SignalWorkspace {
                 },
             );
         }
-        let mut changed = view
-            .unresolved
-            .iter()
-            .any(|binding| !view.bindings.contains(binding));
+        let mut changed = reordered
+            | view
+                .unresolved
+                .iter()
+                .any(|binding| !view.bindings.contains(binding));
         for key in removed {
             if let Some(binding) = binding_for_key(self.library.slots(), &key) {
                 view.bindings.retain(|candidate| candidate != &binding);
@@ -4842,6 +4870,49 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         view.set_scale(&key, None);
         let (_, saved) = workspace.project_graphics_preferences().remove(0);
         assert!(saved.binding_display.is_empty());
+    }
+
+    #[test]
+    fn an_xy_plot_draws_the_other_signals_over_the_first() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("DriveMode");
+        let mut saved = workspace.plot_preferences();
+        saved.xy.line = false;
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, saved.clone())],
+            vec![(panel, "XY".into(), DisplayKind::Xy)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(50);
+        let ctx = egui::Context::default();
+        let mut run = |events: Vec<egui::Event>| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                workspace.show_project_graphics(ui, panel);
+            });
+            output.textures_delta.clear();
+            let text = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            };
+            output.shapes.iter().filter_map(text).collect::<Vec<_>>()
+        };
+        let shown = run(Vec::new());
+        let has = |shown: &[(String, egui::Pos2)], text: &str| {
+            shown.iter().any(|(one, _)| one.contains(text))
+        };
+        assert!(has(&shown, "Throttle [%]") && has(&shown, "DriveMode"));
+        assert!(has(&shown, " pairs, sampled together"), "{shown:?}");
+        assert_eq!(workspace.project_graphics_preferences()[0].1, saved);
     }
 
     #[test]

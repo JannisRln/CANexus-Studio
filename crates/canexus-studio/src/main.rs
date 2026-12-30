@@ -124,6 +124,7 @@ mod xcp_commands;
 mod xcp_fixture;
 mod xcp_names;
 mod xcp_symbols;
+mod xy_plot;
 
 use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{

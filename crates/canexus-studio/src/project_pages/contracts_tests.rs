@@ -159,6 +159,16 @@ fn plot() -> (Value, Vec<(String, Apply)>) {
     (base, changes)
 }
 
+fn xy() -> (Value, Vec<(String, Apply)>) {
+    let (base, mut changes) = plot();
+    changes.extend([
+        set("xy_max_gap_ms", json!(50)),
+        set("xy_pairing", json!("hold")),
+        set("xy_line", json!(false)),
+    ]);
+    (base, changes)
+}
+
 fn xcp() -> (Value, Vec<(String, Apply)>) {
     let symbol = |root: &str| json!({"signal": root, "unit": "a.c"});
     let base = json!({
@@ -300,6 +310,8 @@ fn changes_of_the_built_in_widgets_merge() {
         let ((base, changes), limit) = match entry.kind {
             "builtin.trace" => (json(trace()), 2),
             "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration" => (json(plot()), 3),
+            // Both rules for the pairs of an XY Plot are one decision.
+            XY_KIND => (json(xy()), 4),
             "builtin.canopen" => (json(canopen()), 2),
             NETWORK_KIND | DIAGNOSTICS_KIND => (json(j1939()), 1),
             // Periodic reading and the input of the rows both follow the row axis.

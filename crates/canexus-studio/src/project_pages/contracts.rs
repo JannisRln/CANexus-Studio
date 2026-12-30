@@ -6,7 +6,9 @@
 use canexus_project::contract::{Contract, Setting, Shape};
 use canexus_project::{Provider, WidgetInstance};
 
-use super::{encode_view, read_view, Home, Panel, DIAGNOSTICS_KIND, GENERATOR_KIND, NETWORK_KIND};
+use super::{
+    encode_view, read_view, Home, Panel, DIAGNOSTICS_KIND, GENERATOR_KIND, NETWORK_KIND, XY_KIND,
+};
 use crate::plugin_ui::NATIVE_WIDGET_KIND;
 
 const TRACE: &[Setting<'static>] = &[
@@ -55,6 +57,9 @@ const PLOT: &[Setting<'static>] = &[
     Setting::project("lanes", Shape::Value, "Lanes"),
     Setting::project("numeric_precision", Shape::Value, "Precision"),
     Setting::project("bindings", Shape::Sequence, "Signals"),
+    Setting::project("xy_pairing", Shape::Value, "Pairs"),
+    Setting::project("xy_max_gap_ms", Shape::Value, "Pairs"),
+    Setting::personal("xy_line", "Line"),
     Setting::personal("bars", "Bars"),
     Setting::personal("follow", "Time range"),
     Setting::personal("follow_window", "Time range"),
@@ -144,7 +149,7 @@ impl Provider for Contracts<'_> {
     fn contract(&self, kind: &str) -> Contract<'_> {
         Contract::new(match kind {
             "builtin.trace" => TRACE,
-            "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration" => PLOT,
+            "builtin.graphics" | "builtin.numeric" | XY_KIND | "builtin.xcp.calibration" => PLOT,
             "builtin.canopen" => CANOPEN,
             NETWORK_KIND | DIAGNOSTICS_KIND => J1939,
             "builtin.xcp.array" => XCP_ARRAY,

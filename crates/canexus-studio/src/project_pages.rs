@@ -92,6 +92,8 @@ impl Builtin {
 /// Catalog submenu of the XCP tool widgets and the XCP page template.
 const XCP_GROUP: &str = "XCP";
 
+/// Signals over another signal instead of over time.
+const XY_KIND: &str = "builtin.xy";
 /// Comparison of the selected frame with a reference frame.
 const DIFFERENCE_KIND: &str = "builtin.trace_difference";
 
@@ -114,6 +116,9 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.numeric", "Numeric Display")
         .in_measurement()
         .least(28, 6),
+    Builtin::new(XY_KIND, "XY Plot")
+        .in_measurement()
+        .least(36, 10),
     Builtin::new("builtin.signals", "Signal Explorer").least(32, 9),
     Builtin::new("builtin.canopen", "CANopen Network Explorer").least(36, 8),
     Builtin::new(NETWORK_KIND, "J1939 Network Explorer"),
@@ -155,7 +160,8 @@ fn search_words(kind: &str) -> &'static str {
         "builtin.database" => "dbc messages",
         DIFFERENCE_KIND => "compare diff reference trace",
         "builtin.graphics" => "plot chart curve oscilloscope",
-        "builtin.numeric" => "value data gauge",
+        "builtin.numeric" => "value data gauge bar",
+        XY_KIND => "x/y scatter lissajous characteristic curve chart graph",
         "builtin.canopen" => "nmt sdo pdo eds dcf heartbeat emergency",
         NETWORK_KIND => "ecu address claim pgn",
         DIAGNOSTICS_KIND => "dm1 dm2 dtc spn fmi trouble codes faults",
@@ -179,7 +185,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.database" => ToolbarIcon::Table,
         "builtin.inspector" => ToolbarIcon::Properties,
         DIFFERENCE_KIND => ToolbarIcon::Columns,
-        "builtin.graphics" => ToolbarIcon::Plot,
+        "builtin.graphics" | XY_KIND => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
         "builtin.xcp.calibration" => ToolbarIcon::Edit,
@@ -383,6 +389,7 @@ enum View {
     Plot(PlotPreferences),
     Numeric(PlotPreferences),
     Calibration(PlotPreferences),
+    Xy(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
     Inspector,
@@ -405,6 +412,7 @@ fn display_kind(view: &View) -> Option<DisplayKind> {
         View::Plot(_) => Some(DisplayKind::Graphics),
         View::Numeric(_) => Some(DisplayKind::Numeric),
         View::Calibration(_) => Some(DisplayKind::Calibration),
+        View::Xy(_) => Some(DisplayKind::Xy),
         _ => None,
     }
 }
@@ -701,6 +709,7 @@ fn decode_view(
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, home)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, home)?)),
         "builtin.xcp.calibration" => Ok(View::Calibration(decode_plot(config, home)?)),
+        XY_KIND => Ok(View::Xy(decode_plot(config, home)?)),
         "builtin.canopen" if slot.is_some() => {
             let mut value: CanopenPreferences = decode(config)?;
             value.project_dir = Some(home.directory.clone());
@@ -758,7 +767,7 @@ fn view_text(view: &View, home: &Home) -> Result<String, String> {
             value.objects.filters = value.preferences.groups.take_files(&stored)?;
             encode(&value)
         }
-        View::Plot(value) | View::Numeric(value) | View::Calibration(value) => {
+        View::Plot(value) | View::Numeric(value) | View::Calibration(value) | View::Xy(value) => {
             encode(&portable_plot(value.clone(), home)?)
         }
         View::Canopen(value) => {
@@ -846,7 +855,8 @@ fn projected_binding(
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_)
-        | View::Calibration(_) => slots.panel(&instance.id)?,
+        | View::Calibration(_)
+        | View::Xy(_) => slots.panel(&instance.id)?,
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
@@ -1158,9 +1168,13 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value) | View::Numeric(value) | View::Calibration(value), panel) => {
-                views.graphics.push((panel, value.clone()))
-            }
+            (
+                View::Plot(value)
+                | View::Numeric(value)
+                | View::Calibration(value)
+                | View::Xy(value),
+                panel,
+            ) => views.graphics.push((panel, value.clone())),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
         }
@@ -1480,6 +1494,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | DIFFERENCE_KIND
         | "builtin.graphics"
         | "builtin.numeric"
+        | XY_KIND
         | "builtin.xcp.calibration"
         | "builtin.xcp.array"
         | "builtin.xcp.symbols"
@@ -2607,8 +2622,10 @@ fn capture_projection(
                     .iter()
                     .find(|(panel, _)| *panel == binding.panel)
                 {
-                    if let View::Plot(value) | View::Numeric(value) | View::Calibration(value) =
-                        &mut binding.view
+                    if let View::Plot(value)
+                    | View::Numeric(value)
+                    | View::Calibration(value)
+                    | View::Xy(value) = &mut binding.view
                     {
                         value.clone_from(settings);
                     }
@@ -3001,7 +3018,7 @@ impl ProjectPages {
             .filter(|(_, widget)| {
                 matches!(
                     widget.kind.as_str(),
-                    "builtin.graphics" | "builtin.numeric" | "builtin.xcp.calibration"
+                    "builtin.graphics" | "builtin.numeric" | XY_KIND | "builtin.xcp.calibration"
                 )
             })
             .filter_map(|(page, widget)| {

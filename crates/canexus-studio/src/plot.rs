@@ -6,7 +6,12 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
-use crate::{project_pages, toolbar_icons::ToolbarIcon, value_scale::ValueScale};
+use crate::{
+    project_pages,
+    toolbar_icons::ToolbarIcon,
+    value_scale::ValueScale,
+    xy_plot::{Pairing, XyPreferences},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -35,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::signal_store::{Freshness, Sample, Series, SignalHub, StoreState};
 
 /// Shortest and longest visible time span in seconds.
-const MIN_SPAN_S: f64 = 1e-3;
-const MAX_SPAN_S: f64 = 1e6;
+pub(crate) const MIN_SPAN_S: f64 = 1e-3;
+pub(crate) const MAX_SPAN_S: f64 = 1e6;
 const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
 /// Gutter for the Y-axis title and tick labels.
 const LEFT_MARGIN: f32 = 76.0;
@@ -80,7 +85,7 @@ pub struct Point {
 }
 
 /// Whether a sample can be drawn (decoded and finite).
-fn plottable(sample: &Sample) -> bool {
+pub(crate) fn plottable(sample: &Sample) -> bool {
     sample.valid()
         && sample.value().is_finite()
         && sample.t.is_finite()
@@ -89,7 +94,7 @@ fn plottable(sample: &Sample) -> bool {
 
 /// A projected timeline is not a clock correlation. Never join consecutive
 /// samples across a domain, resolution or explicit clock discontinuity.
-fn clock_break(previous: EventTimestamp, next: EventTimestamp) -> bool {
+pub(crate) fn clock_break(previous: EventTimestamp, next: EventTimestamp) -> bool {
     next.delta_ticks(previous).is_none_or(|delta| delta < 0)
 }
 
@@ -560,6 +565,12 @@ struct StoredPlot {
     numeric_precision: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     bars: bool,
+    #[serde(default, skip_serializing_if = "Pairing::is_default")]
+    xy_pairing: Pairing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xy_max_gap_ms: Option<u32>,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    xy_line: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<StoredBinding>,
 }
@@ -588,6 +599,9 @@ impl From<PlotPreferences> for StoredPlot {
             overview: value.overview,
             numeric_precision: value.numeric_precision,
             bars: value.bars,
+            xy_pairing: value.xy.pairing,
+            xy_max_gap_ms: value.xy.max_gap_ms,
+            xy_line: value.xy.line,
             bindings,
         }
     }
@@ -615,6 +629,11 @@ impl From<StoredPlot> for PlotPreferences {
             overview: value.overview,
             numeric_precision: value.numeric_precision,
             bars: value.bars,
+            xy: XyPreferences {
+                pairing: value.xy_pairing,
+                max_gap_ms: value.xy_max_gap_ms,
+                line: value.xy_line,
+            },
             bindings: value
                 .bindings
                 .into_iter()
@@ -641,6 +660,8 @@ pub(crate) struct PlotPreferences {
     pub(crate) numeric_precision: Option<usize>,
     /// Shows a bar beside each value of a Numeric Display.
     pub(crate) bars: bool,
+    /// How an XY Plot combines and draws its signals.
+    pub(crate) xy: XyPreferences,
     pub(crate) bindings: Vec<SignalBinding>,
     pub(crate) binding_display: Vec<BindingDisplay>,
 }
@@ -656,6 +677,7 @@ impl Default for PlotPreferences {
             overview: true,
             numeric_precision: None,
             bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -682,6 +704,7 @@ impl PlotPreferences {
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
             && self.numeric_precision.is_none_or(|digits| digits <= 9)
+            && self.xy.valid()
             && (1..self.legend_columns.len())
                 .all(|end| !self.legend_columns[..end].contains(&self.legend_columns[end]))
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
@@ -933,6 +956,7 @@ impl PlotState {
             overview: self.show_overview,
             numeric_precision: None,
             bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         }
@@ -2676,7 +2700,7 @@ fn x_to_time(x: f32, view: (f64, f64), area: Rect) -> f64 {
 
 /// Zooms a value range around `anchor` (0 = bottom, 1 = top), or `None` when
 /// the result would exceed the precision or range of `f64`.
-fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f64)> {
+pub(crate) fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f64)> {
     let anchor = anchor.clamp(0.0, 1.0);
     let span = (hi - lo) * (-f64::from(scroll) * 0.0015).exp();
     let at = lo + (hi - lo) * anchor;
@@ -2796,12 +2820,12 @@ fn color_key(ui: &mut egui::Ui, color: Color32, visible: bool, name: &str) -> eg
 }
 
 /// Checks a physical axis without accepting non-finite or overflowing spans.
-fn valid_y_range(lo: f64, hi: f64) -> bool {
+pub(crate) fn valid_y_range(lo: f64, hi: f64) -> bool {
     lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
 }
 
 /// Gives constant traces a finite, non-zero range without changing sample values.
-fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
+pub(crate) fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
     if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
         let pad = (lo.abs() * 0.05).max(0.5);
         lo -= pad;
@@ -2811,7 +2835,7 @@ fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
 }
 
 /// Bounds off-screen coordinates before conversion to the native painter's f32.
-fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
+pub(crate) fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
     ((value - lo) / (hi - lo)).clamp(-4096.0, 4096.0) as f32
 }
 
@@ -2847,7 +2871,7 @@ fn value_area(area: Rect) -> Rect {
 
 /// Tick values with labels for one Y scale: round steps about `spacing` points
 /// apart, or both ends when the scale is too short for a round step.
-fn y_ticks(lo: f64, hi: f64, height: f32, spacing: f32) -> Vec<(f64, String)> {
+pub(crate) fn y_ticks(lo: f64, hi: f64, height: f32, spacing: f32) -> Vec<(f64, String)> {
     let step = nice_step((hi - lo) / f64::from(height / spacing).max(1.0));
     let first = (lo / step).ceil();
     let last = (hi / step).floor();
@@ -4001,6 +4025,7 @@ mod tests {
             overview: false,
             numeric_precision: None,
             bars: false,
+            xy: XyPreferences::default(),
             bindings: Vec::new(),
             binding_display: Vec::new(),
         };

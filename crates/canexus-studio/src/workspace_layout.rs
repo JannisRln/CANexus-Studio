@@ -1533,6 +1533,7 @@ mod tests {
             overview: false,
             numeric_precision: Some(4),
             bars: true,
+            xy: crate::xy_plot::XyPreferences::default(),
             binding_display: vec![crate::plot::BindingDisplay {
                 binding_index: 0,
                 settings: crate::plot::SignalDisplay {
