@@ -106,6 +106,7 @@
 ## DEV-039 / DEV-029 — Shared UDS profiles
 
 - In Progress. Codex, `feat/DEV-039-uds-project-profiles`, base `276e0ad`. REQ-DIAG-007/008/009, REQ-GIT-011–015. Project discovery and object validation, Studio project staging and Diagnostics UI. Uses existing project save and conflict handling. No automatic transmission or shared authorization.
+- PR #688, c77f038. Linux build, workspace Clippy, 3869 tests passed (86 ignored), 79 selected Studio tests including mock capture passed. [X11 project startup](https://github.com/JannisRln/CANexus-Studio/actions/runs/52726177835/job/163183953799) caught a missing diagnostics entry in the exact folder assertion. Updated the expected list and retained both folder and file checks.
 - [Usage and storage](DEV-039-uds-diagnostics-panel.md#shared-ecu-profiles). Linux during development: all 282 project tests passed, including relocation and parallel Git merges. Explicit staging, save and reopen, named-channel selection, ODX loading and passive narrow/wide rendering passed. Final workspace and native evidence tracked in PR. Physical ECU verification remains open.
 
 ## DEV-039 — Search UDS history
