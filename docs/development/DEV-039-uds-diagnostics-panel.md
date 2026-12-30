@@ -197,3 +197,85 @@ frames of a request to all ECUs, but does not join them to one transaction. The 
 the request. It cannot be switched off, so another simulated node on 7E0 of the virtual CAN 1
 would answer as well. Tests use the virtual bus and the mock adapter; no real ECU
 or driver is qualified. Test on an authorized bench before physical use.
+
+### Search history (REQ-DIAG-007)
+
+Search by service, target, result label, VIN or contiguous hex bytes. For
+example, enter `F190` for the VIN identifier or `7F 22 31` for a negative
+read response. Search checks the entire retained request and final response
+separately, including bytes beyond the row preview. Combine with **Issues only**
+to narrow the results. **Reset filters** keeps the history and selection.
+Selecting a row scrolls to the numbered exchange. Filtering leaves the
+inspected exchange available even if it falls outside the results.
+
+### Service browser and fault memory (REQ-DIAG-007)
+
+In **Console**, choose **Service form** and **Browse services** to find a
+service by name, group or hexadecimal SID. **Favorite** pins the selected
+service while this panel stays open. **Change session** and **Tester Present**
+open their forms with positive responses enabled. Check the target and
+preview before sending. The live session label reports the last recorded session
+for a single route, including requests with a suppressed positive response.
+It cannot detect an ECU timing out silently.
+
+In **Fault memory**, **Prepare read** opens the console with `19 02 FF`.
+Send it explicitly, then return to **Fault memory**. **Latest** follows the
+newest DTC request in the history across all targets, including counts,
+clear attempts and failures. Check the target and request bytes, or select
+a numbered exchange to keep that result in view while new replies arrive.
+When an entry leaves the bounded history, the view returns to Latest.
+The status buttons filter records in the chosen response locally. An empty
+filter result says nothing about other responses. **Inspect exchange** opens
+the matching console detail. Neither selecting an exchange nor filtering it
+changes the target, grants permission or sends a request.
+
+### Named reads from ODX-D and PDX (REQ-DIAG-008, partial)
+
+In **Console → Service form → ODX / PDX**, choose **Open ODX-D or PDX…**.
+Try [the synthetic VIN fixture](../../crates/canexus-studio/assets/tests/vehicle.odx-d)
+with **Demo ECU**. Search for `Engine F190`, select the parameter and check
+the preview `22 F1 90`. Send explicitly to read the demo VIN. A choice
+prepares a single read and leaves the target, raw draft, write DID, write
+data and permissions unchanged. The write DID starts blank. **Unload**
+removes the panel-local catalog. A failed replacement retains the previous
+catalog. There is no project persistence or automatic ECU association.
+
+The background loader scans UTF-8 ODX-D XML (.odx-d or .odx) and .odx-d
+members of a PDX ZIP in memory. It lists DIAG-SERVICE short names with a
+resolved REQUEST-REF and exactly two CODED-CONST parameters in wire order.
+These must be unsigned standard-length big-endian integers at byte positions
+0 and 1, with 8-bit SID 34 and a 16-bit DID. Numeric constants are decimal
+or explicitly 0x-prefixed. The browser shows the source, skipped service
+count and up to eight examples. Duplicate request IDs reject the document.
+
+Limits are 16 MiB per input and in total for expanded definitions, 512
+archive members, 250,000 XML nodes per import and 8,192 parameter rows.
+No extraction, DTD resolution, PDX index processing, CDD import or schema
+validation. Names describe candidate requests and do not establish ECU
+compatibility. The fixture exercises the supported subset only.
+
+### Response values and ECU variants (REQ-DIAG-008/010, partial)
+
+A catalog selection for a single ECU binds its response layout when the
+form sends a matching read. In **Selected exchange**, look for the parameter
+name, source and decoded values. The demo returns VIN WCNX0DEMO00000001.
+Recorded values survive catalog replacement. Raw mode, broadcasts, negative
+responses and unselected DIDs do not use a catalog layout. The app always
+keeps the original bytes. An unsupported layout, DID mismatch or incorrect
+payload size cannot produce partial physical values.
+
+Supported positive responses have SID 0x62, a two-byte echoed or constant
+DID, and up to 32 contiguous, byte-aligned VALUE fields with DOP-REFs.
+Types include printable ASCII, byte fields and signed two's-complement or
+unsigned integers up to 32 bits in either byte order. The decoder supports
+IDENTICAL and single-scale LINEAR conversion with finite coefficients,
+closed integer bounds and referenced unit labels. Bit fields, arbitrary
+formulas, variable sizes and multiple response layouts use raw display.
+
+The loader resolves local IDs and explicit DOCREF links to unique container
+short names among the imported ODX-D members. Layer inheritance follows
+PARENT-REF links up to 32 layers and honors named diagnostic exclusions
+and local overrides. Ambiguous parent definitions are skipped. Missing or
+cyclic parents invalidate the affected layer. The loader bounds traversal
+at 65,536 layer and service visits per document. It does not infer a vehicle
+variant, implement vendor-specific precedence rules or access external files.

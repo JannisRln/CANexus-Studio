@@ -506,8 +506,10 @@ pub struct FormState {
     pub reset: ResetType,
     /// Set the suppressPosRspMsgIndicationBit.
     pub suppress: bool,
-    /// Hex DID list (0x22) or single DID (0x2E).
+    /// Hex DID list for reads (0x22).
     pub did: String,
+    /// Independent write target so a catalog read cannot retarget pending data.
+    pub write_did: String,
     /// Hex data bytes for 0x2E.
     pub data: String,
     /// 0x19 sub-function.
@@ -526,6 +528,7 @@ impl Default for FormState {
             reset: ResetType::Soft,
             suppress: false,
             did: "F190".into(),
+            write_did: String::new(),
             data: String::new(),
             dtc_sub: DtcSub::ByMask,
             mask: "08".into(),
@@ -565,7 +568,7 @@ impl FormState {
                 Request::ReadDataByIdentifier { dids }
             }
             Service::WriteDid => {
-                let did = parse_hex_number(&self.did, 4, "DID")? as u16;
+                let did = parse_hex_number(&self.write_did, 4, "DID")? as u16;
                 let data = parse_hex_bytes(&self.data)?;
                 if data.is_empty() {
                     return input_error("write data is empty");
@@ -1343,7 +1346,7 @@ mod tests {
         let mut diag = Diagnostics::new();
         let write = FormState {
             service: Service::WriteDid,
-            did: "0100".into(),
+            write_did: "0100".into(),
             data: "09 09 09".into(),
             ..FormState::default()
         };
@@ -1385,7 +1388,7 @@ mod tests {
         let mut diag = Diagnostics::new();
         let write = FormState {
             service: Service::WriteDid,
-            did: "0100".into(),
+            write_did: "0100".into(),
             data: "01".into(),
             ..FormState::default()
         };

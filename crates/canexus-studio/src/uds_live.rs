@@ -226,6 +226,10 @@ impl Bus {
         Some(number)
     }
 
+    pub(crate) fn is_broadcast(&self) -> bool {
+        self.all_ecus
+    }
+
     pub(crate) fn blocked_reason(&self, request: &Request) -> Option<String> {
         self.access.blocked_reason(request)
     }
@@ -422,11 +426,21 @@ impl Bus {
             } else {
                 ds::status(ui, StatusKind::Success, "Ready to send");
             }
-            if let Some(session) = route.and_then(|route| status.session(route)) {
-                ui.label(format!(
-                    "Last session: {}",
-                    crate::diagnostics::session_label(session)
-                ));
+            if self.all_ecus {
+                ui.label("Sessions vary by ECU");
+            } else if let Some(route) = route {
+                let session = status.session(route);
+                let name = session
+                    .map(crate::diagnostics::session_label)
+                    .unwrap_or_else(|| "Unknown".into());
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Last recorded session · {name}"),
+                );
+                if status.keep_alive == Some((route, self.format())) {
+                    ui.label("Tester Present · every 2 s outside Default");
+                }
             }
             if let Some(reason) = &status.keep_alive_ended {
                 ds::status(

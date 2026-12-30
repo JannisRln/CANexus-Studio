@@ -103,6 +103,20 @@
 - Changed: the favorite objects of an assigned CANopen device [stay](DEV-032-signal-explorer-plot.md#favorites-and-recently-used-signals-2026-12-29) after the application ends, for each device of the project.
 - Evidence (Linux, local): Clippy; 3785 workspace tests passed, 86 ignored. In the running app (Xvfb, dark): two favorites of a device with a test EDS file, before and after a restart. Not checked in the running app: the live values of favorites on the node overview; a real device, native Windows use.
 
+## DEV-039 — Search UDS history
+
+- Codex, same branch and PR #676 on 098540d. REQ-DIAG-008/010: typed positive response decoding and exchange provenance in diagnostics_panel, synthetic ODX fixtures and documentation.
+- Linux during development: Clippy on Studio binary and tests, 63 selected diagnostics and UDS tests with mock adapter passed. Includes ASCII, signed linear conversion, units, inherited services and exclusions. Final revision checks tracked on PR #676. Physical conformance and manufacturer descriptions remain open.
+
+- Codex, same branch and PR #676, refreshed on a6fbee2. REQ-DIAG-008 partial: read-only ODX-D/PDX catalog for the Diagnostics panel, Studio manifest and lockfile, fixtures and tests.
+- Linux on the ODX increment: Studio binary tests (1752 passed, 25 ignored), both UDS mock capture tests run separately, Studio binary and tests Clippy with warnings denied, project-state and diff checks passed. Includes synthetic XML and generated PDX plus headless light/dark layouts. No vendor conformance or physical ECU evidence.
+
+- Follow-up on fd97990, same owner and branch. Diagnostics panel, service browser, fault snapshots and live session labels in uds_live.rs. REQ-DIAG-007. No transmission changes.
+- Local Linux follow-up: 52 tests matched by uds or diagnostics passed with the native mock adapter, including both capture cases and headless 320/1200 point panel rendering. Debug symbols stripped for disk space. Physical ECU and manual desktop checks remain open.
+
+- In Progress. Codex, `feat/DEV-039-uds-history-search`, base `2b10e689`. REQ-DIAG-007, existing Diagnostics panel and its tests only. No transport changes.
+- PR #676. Linux at dc02dcf: 35 diagnostics tests passed (including 8 panel tests) with test binary debug symbols stripped after local storage exhaustion. Formatting, project state and diff checks passed. Refreshed against 363d73c. Workspace and native CI pending. No hardware qualification.
+
 ## DEV-029 / DEV-032 — Kept favorites of the Symbol Explorer (2026-12-29)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `30f0cf95`; PR #674, merged as `2b10e689` with 7 of 7 checks passed on `7785f555`. Owned scope: Studio `symbol_favorites.rs` (new), favorites in `project_pages/xcp/explorer.rs` and `symbol_index.rs`, `project_ui.rs`. REQ-SIG-012 (partial), REQ-XCP-UX-005 (partial), following DEV-DEC-157.
