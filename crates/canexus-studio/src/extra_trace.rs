@@ -232,6 +232,7 @@ impl ExtraTrace {
             controls,
             mode,
             delta_visible: self.trace.delta_drawn(),
+            change_visible: self.trace.draws(Column::Change),
             dbc,
             follow_tail: mode == TraceMode::Chronological
                 && controls.follow

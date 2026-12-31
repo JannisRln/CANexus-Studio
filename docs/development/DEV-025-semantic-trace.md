@@ -359,3 +359,10 @@ The values are those of the Bus Statistics table (DEV-032), for a measurement an
 A transmitted frame no longer takes the state of the received message with the same ID.
 
 Tests: `trace_timing::tests`, `dbc_cycle_times_become_rows_with_period_statistics`.
+
+## Changes of diagnostic messages and in filtered views (2026-12-30)
+
+- A frame of a diagnostic request or answer (UDS over ISO-TP) is compared with the same place in the last such message: an answer with the last answer to the same request, in the fixed and the chronological Trace. Before, it was compared with the frame before it on the same identifier, which carries another part of the message, a flow control frame or another service, so that nearly every byte counted as changed.
+- The Change column gives the changed bytes of an answer of several frames at its last frame, counted within the message. The other frames say that the answer is compared there. "the same request was not sent before" means that there is no earlier answer in the history. "Response pending" is no answer.
+- A single frame is treated like this only if it belongs to a request with an answer. ISO-TP messages of other protocols still compare frame by frame.
+- The Change column of a chronological view with a filter or another sort order compares with the frame that was before on the bus, also if the filter leaves that one out. Hiding XCP counts as a filter. Before, it always said "no previous occurrence". The search reads back at most 262,144 frames of the history in memory; a row whose frame before is older than that or only on disk still says so.

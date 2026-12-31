@@ -281,6 +281,7 @@ fn append_chronological(
     }
     let mut result = QueryResult {
         mode: TraceMode::Chronological,
+        need_previous: spec.need_previous,
         live: (entries.len() <= MAX_LIVE_ENTRIES).then_some(LiveState {
             oldest: live.oldest,
             mode: LiveMode::Chronological {
@@ -303,9 +304,12 @@ fn append_chronological(
         incremental_events: Some(added.len()),
         ready_page: None,
     };
-    result.ready_page = materialise(&result, page_count(&result) - 1, |seq| {
-        find_event(&input.rows, seq).or_else(|| find_event(&input.previous_page, seq))
-    });
+    // The frame before a row may be older than these rows.
+    if !result.need_previous {
+        result.ready_page = materialise(&result, page_count(&result) - 1, |seq| {
+            find_event(&input.rows, seq).or_else(|| find_event(&input.previous_page, seq))
+        });
+    }
     request
         .progress
         .done

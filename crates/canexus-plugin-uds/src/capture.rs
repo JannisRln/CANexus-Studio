@@ -107,6 +107,21 @@ impl Completions {
             .get(&(event.id, event.channel))
             .cloned()
     }
+    /// The last exchange before `exchange` with the same ECU for which `same`
+    /// is true. `None` if it is no longer kept.
+    #[must_use]
+    pub fn previous(
+        &self,
+        exchange: &Arc<Exchange>,
+        same: impl Fn(&Exchange) -> bool,
+    ) -> Option<Arc<Exchange>> {
+        let history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut newest_first = history.transactions.iter().rev();
+        newest_first.find(|other| Arc::ptr_eq(other, exchange))?;
+        newest_first
+            .find(|other| other.route == exchange.route && same(other))
+            .cloned()
+    }
     pub fn recent(&self, channel: ChannelId) -> Vec<Arc<Exchange>> {
         self.0
             .lock()

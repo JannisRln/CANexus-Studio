@@ -206,6 +206,8 @@ pub(crate) struct SyncInput<'a> {
     pub(crate) mode: TraceMode,
     /// The Delta column is visible.
     pub(crate) delta_visible: bool,
+    /// The Change column is visible.
+    pub(crate) change_visible: bool,
     pub(crate) dbc: &'a [DbcSlot],
     /// The view follows the live end in ascending sequence order.
     pub(crate) follow_tail: bool,
@@ -222,6 +224,7 @@ struct SpecKey {
     controls: ModePreferences,
     groups: crate::trace_filter_groups::QueryKey,
     need_delta: bool,
+    need_previous: bool,
     /// Messages of several frames decide on the result.
     related: bool,
     /// Names decide on the result.
@@ -429,6 +432,7 @@ impl ViewQuery {
             keep_last: input.follow_tail,
             need_delta: input.mode == TraceMode::Chronological
                 && (input.delta_visible || input.controls.sort_place(Column::Delta).is_some()),
+            need_previous: input.mode == TraceMode::Chronological && input.change_visible,
             dbc: if name_used {
                 crate::dbc_library::set_key(input.dbc)
             } else {
@@ -579,6 +583,7 @@ impl ViewQuery {
                 descending: input.controls.descending,
                 then: input.controls.then.clone(),
                 need_delta: key.need_delta,
+                need_previous: key.need_previous,
                 related: key.related,
                 max_results: self.max_results,
                 keep_last: input.follow_tail,
@@ -1011,6 +1016,7 @@ mod tests {
             controls,
             mode,
             delta_visible: false,
+            change_visible: false,
             dbc: &[],
             follow_tail: false,
             frozen: false,

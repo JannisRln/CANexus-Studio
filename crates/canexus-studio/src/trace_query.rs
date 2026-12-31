@@ -71,6 +71,9 @@ const CHECK_EVERY: u64 = 4096;
 const MAX_DELTA_KEYS: usize = 262_144;
 /// Most Fixed message identities aggregated (each keeps its latest frame).
 const MAX_IDENTITIES: usize = 65_536;
+/// Most frames of a page and before it that are read to find the frame before
+/// each row.
+const MAX_LOOK_BACK: usize = 262_144;
 /// Longest wait for the capture worker to hand over its retained batches.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Marks an entry whose event is still in RAM (fetched by sequence).
@@ -96,6 +99,9 @@ pub(crate) struct QuerySpec {
     pub(crate) then: Vec<SortLevel>,
     /// Whether rows need the same-ID delta (Delta column visible or sorted).
     pub(crate) need_delta: bool,
+    /// Whether chronological rows need the frame of the same message before
+    /// them (Change column visible).
+    pub(crate) need_previous: bool,
     /// Also list the frames that belong together with a match, see
     /// [`crate::trace_related`]. Chronological mode only.
     pub(crate) related: bool,
@@ -200,6 +206,8 @@ pub(crate) struct Entry {
 /// The finished, immutable index of one query.
 pub(crate) struct QueryResult {
     pub(crate) mode: TraceMode,
+    /// Pages get the frame before each row, see [`QuerySpec::need_previous`].
+    need_previous: bool,
     /// Matches in sort order, at most the spec's cap.
     pub(crate) entries: Vec<Entry>,
     /// Frames that were only on disk at query time, referenced by `slot`.
@@ -992,6 +1000,7 @@ fn finish_scan<'a, K: SortKey<'a>>(
         + previous_bytes;
     Ok(QueryResult {
         mode: spec.mode,
+        need_previous: spec.need_previous,
         entries,
         spilled: scanner.spilled,
         fixed_previous,
@@ -1055,12 +1064,60 @@ pub(crate) fn fetch_page(
         events.push(*event);
         stats.push(row_stat(result, entry));
     }
+    if let Some(view) = view.as_ref().filter(|_| result.need_previous) {
+        find_previous(view, &events, &mut stats, cancel)?;
+    }
     Ok(PageRows {
         events: events.into(),
         stats: stats.into(),
         released,
         released_range: range,
     })
+}
+
+/// Finds the frame of the same message before each row, whatever the filter
+/// left out. Reads the RAM history backwards from the newest row; rows whose
+/// predecessor is older than that or only on disk get none.
+fn find_previous(
+    view: &RetainedView<CanFrame>,
+    rows: &[Observed<CanFrame>],
+    stats: &mut [RowStat],
+    cancel: &CancelToken,
+) -> Result<(), QueryError> {
+    let mut newest_first: Vec<_> = (0..rows.len()).collect();
+    newest_first.sort_unstable_by_key(|&row| std::cmp::Reverse(rows[row].id.sequence));
+    let Some(newest) = newest_first.first().map(|&row| rows[row].id.sequence) else {
+        return Ok(());
+    };
+    let mut open = newest_first.into_iter().peekable();
+    let mut waiting: HashMap<MessageIdentity, usize> = HashMap::new();
+    let batches = view.batches().iter().rev();
+    let frames = batches
+        .flat_map(|batch| batch.events().iter().rev())
+        .skip_while(|frame| frame.id.sequence > newest);
+    for (read, frame) in frames.take(MAX_LOOK_BACK).enumerate() {
+        if (read as u64).is_multiple_of(CHECK_EVERY) && cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
+        let identity = MessageIdentity::from(frame);
+        if let Some(row) = waiting.remove(&identity) {
+            stats[row].previous = Some(*frame);
+        }
+        // Rows from disk are not part of this view.
+        while open
+            .peek()
+            .is_some_and(|&row| rows[row].id.sequence > frame.id.sequence)
+        {
+            open.next();
+        }
+        if let Some(row) = open.next_if(|&row| rows[row].id.sequence == frame.id.sequence) {
+            waiting.insert(identity, row);
+        }
+        if waiting.is_empty() && open.peek().is_none() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn row_stat(result: &QueryResult, entry: &Entry) -> RowStat {

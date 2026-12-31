@@ -21,6 +21,7 @@ use crate::{
     dbc_library::DbcSlot,
     j1939_transport::{shown_transfer, transports_message, TransferLog},
     trace_projection::{MessageIdentity, TraceRow},
+    uds_frames,
 };
 
 /// Width in points of the symbol cell next to the disclosure control.
@@ -560,7 +561,9 @@ impl ShownPayloads {
         now: f64,
     ) -> (ByteChanges, Option<f64>) {
         let mut result = previous_changes(slots, transfers, row);
-        if transports_message(slots, row.event) {
+        if transports_message(slots, row.event)
+            || uds_frames::transports_diagnostics(transfers, row.event)
+        {
             // Another packet on screen is not a change of its bytes.
             return (result, None);
         }
@@ -615,8 +618,8 @@ fn first_shown(sequence: u64, data: &[u8]) -> ShownBytes {
 }
 
 /// Bytes that differ from the previous comparable frame of the message. A
-/// packet of a J1939 message of several frames is compared with the same place
-/// in the message before.
+/// frame of a J1939 message of several frames or of a diagnostic message is
+/// compared with the same place in the message before.
 pub(crate) fn previous_changes(
     slots: &[DbcSlot],
     transfers: Option<&TransferLog>,
@@ -628,6 +631,15 @@ pub(crate) fn previous_changes(
             .previous
             .and_then(|_| shown_transfer(slots, transfers, row.event));
         let changed = transfer.and_then(|transfer| transfer.changed_bytes(row.event));
+        return changed.map_or_else(ByteChanges::default, |changed| ByteChanges {
+            changed,
+            compared: true,
+        });
+    }
+    if uds_frames::transports_diagnostics(transfers, row.event) {
+        let changed = row
+            .previous
+            .and_then(|_| uds_frames::changed_bytes(transfers, row.event));
         return changed.map_or_else(ByteChanges::default, |changed| ByteChanges {
             changed,
             compared: true,

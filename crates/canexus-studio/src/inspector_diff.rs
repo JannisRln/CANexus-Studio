@@ -808,6 +808,21 @@ mod tests {
             assert_eq!(cell(1, part), "\u{2014}");
         }
         assert_eq!([cell(1, 0), cell(1, 3)], ["Reference", "Reference"]);
+        // Without a reference, an answer is compared with the one before.
+        let change = |index: usize| {
+            let row = TraceRow {
+                previous: Some(&events[index - 1]),
+                ..TraceRow::new(&events[index])
+            };
+            row_change(&[], view.transfers, &row).text()
+        };
+        assert_eq!(change(8), answered);
+        let bytes = |index: usize| crate::uds_frames::changed_bytes(view.transfers, &events[index]);
+        assert_eq!([1, 6, 8].map(bytes), [None, Some(0), Some(0b100)]);
+        // The same request; "response pending" and flow control are no answer.
+        assert_eq!([4, 5, 7].map(bytes), [Some(0), None, None]);
+        assert!(change(3).ends_with("the same request was not sent before"));
+        assert!(change(6).ends_with("the answer is compared at its last frame"));
         assert_eq!(cell(1, 10), "Other request");
         assert_eq!(cell(1, 14), "Other message");
         assert!(cell(10, 12).starts_with("Unknown: the data of this service"));

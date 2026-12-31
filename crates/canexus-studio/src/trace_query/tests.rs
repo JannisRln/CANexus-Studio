@@ -112,6 +112,7 @@ pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> Quer
         then: controls.then.clone(),
         related: controls.related,
         need_delta: controls.sort_place(Column::Delta).is_some(),
+        need_previous: false,
         max_results: cap,
         keep_last: false,
         first_visible: 0,
@@ -358,6 +359,45 @@ fn further_sort_columns_order_the_rows_the_ones_before_leave_equal() {
             .collect::<Vec<_>>(),
         expected.iter().map(|row| row.0).collect::<Vec<_>>()
     );
+}
+
+/// The Change column of a filtered view compares with the frame that was
+/// really before, also if the filter leaves that one out (REQ-TRACE-069).
+#[test]
+fn pages_of_a_filtered_view_carry_the_frame_before_each_row() {
+    let events: Vec<_> = (0..6_000).map(traffic).collect();
+    let mut expected = project_rows(&events, TraceMode::Chronological);
+    crate::trace_projection::annotate_previous(&mut expected);
+    let source = archive_source(history_of(6_000, 128));
+    let cancel = CancelToken::new();
+    for (sort, descending) in [(Column::Sequence, false), (Column::Data, true)] {
+        let view = controls(|c| {
+            c.id = "100..103".into();
+            c.data = "1?".into();
+            c.sort_only(sort, descending);
+        });
+        let query = |need_previous| QuerySpec {
+            need_previous,
+            ..spec(TraceMode::Chronological, &view, 10_000)
+        };
+        let result = run(request(query(true), source.clone())).unwrap();
+        assert!(result.entries.len() > 100, "{}", result.entries.len());
+        let mut left_out = 0;
+        for start in (0..result.entries.len()).step_by(50) {
+            let page = fetch_page(&result, &source, start, 50, &cancel).unwrap();
+            for (event, stat) in page.events.iter().zip(page.stats.iter()) {
+                let row = &expected[event.id.sequence as usize];
+                assert_eq!(stat.previous.as_ref(), row.previous);
+                let shown = |seq| result.entries.iter().any(|entry| entry.seq == seq);
+                left_out += usize::from(row.previous.is_some_and(|p| !shown(p.id.sequence)));
+            }
+        }
+        assert!(left_out > 0);
+
+        let result = run(request(query(false), source.clone())).unwrap();
+        let page = fetch_page(&result, &source, 0, 50, &cancel).unwrap();
+        assert!(page.stats.iter().all(|stat| stat.previous.is_none()));
+    }
 }
 
 #[test]

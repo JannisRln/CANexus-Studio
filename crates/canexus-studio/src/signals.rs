@@ -703,6 +703,9 @@ struct ProjectGraphics {
     navigation_target: Option<Panel>,
     /// Plot under the pointer and the time there; the other plots show it too.
     pointer: Option<(Panel, f64)>,
+    /// Whether all plots share the cursors A and B, and where these are.
+    common_measurement: bool,
+    measurement: Option<(f64, f64)>,
 }
 
 impl ProjectGraphics {
@@ -3136,7 +3139,17 @@ impl SignalWorkspace {
             view.plot.offers_add = true;
             view.plot.measuring = self.measuring;
             view.plot.shared_t = shared;
+            let common = graphics.common_measurement;
+            view.plot.common_measurement = Some(common);
+            if common {
+                view.plot.measurement = graphics.measurement;
+            }
             let removed = view.plot.show(ui, hub);
+            graphics.common_measurement = view.plot.common_measurement == Some(true);
+            if graphics.common_measurement && graphics.measurement != view.plot.measurement {
+                graphics.measurement = view.plot.measurement;
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
             pointer = view.plot.pointer_time();
             add = view.plot.take_add_request();
             dragged = view.plot.take_dragged();
@@ -4952,6 +4965,20 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         let times = frame(&mut workspace, inside);
         assert_eq!(times.len(), 3, "{times:?}");
         assert!(times.iter().all(|time| *time == times[0]));
+        // A and B move together only if the user wants it.
+        fn plot(workspace: &mut SignalWorkspace, index: usize) -> &mut crate::plot::PlotState {
+            &mut workspace.project_graphics.as_mut().unwrap().instances[index].plot
+        }
+        plot(&mut workspace, 0).measurement = Some((1.0, 2.0));
+        frame(&mut workspace, inside);
+        assert_eq!(plot(&mut workspace, 1).measurement, None);
+        let graphics = workspace.project_graphics.as_mut().unwrap();
+        graphics.common_measurement = true;
+        graphics.measurement = Some((1.0, 3.0));
+        frame(&mut workspace, inside);
+        for index in 0..2 {
+            assert_eq!(plot(&mut workspace, index).measurement, Some((1.0, 3.0)));
+        }
         // Neither the closed plot nor one without the pointer keeps it.
         let outside = egui::pos2(500.0, 495.0);
         frame(&mut workspace, outside);
