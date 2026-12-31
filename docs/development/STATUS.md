@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-011 — Exact DBC integers (2026-12-30)
+
+- In Progress. Codex, branch `feat/DEV-011-exact-dbc-integers`, base `a6fbee29`. REQ-DBC-002, REQ-DBC-004. Scope covers Core DBC values and integer attributes, import fixtures and this entry. No runtime or schema changes. Remaining grammar and platform verification stay open.
+- Fixed fractional labels and integer attributes rounding to a different raw value. Both regression fixtures failed before the change. Linux Core all-target tests passed (1280 passed, 44 ignored), including exact signed boundaries, decimal exponents and invalid cycle times. Windows and desktop checks pending.
+
 ## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `232954ec`; PR #685. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`; `inspector_diff.rs`. REQ-WORK-006 (partial), REQ-VIEW-007, REQ-TRACE-036, REQ-TRACE-037.

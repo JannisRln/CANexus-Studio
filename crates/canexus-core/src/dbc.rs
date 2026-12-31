@@ -263,3 +263,62 @@ impl<T> DbcCatalog<T> {
             .ok_or(DbcCatalogError::UnknownSource(id))
     }
 }
+
+/// Parse integer-valued decimal and scientific notation without rounding a
+/// fraction to a neighbouring raw value. Work is bounded by the token length.
+fn decimal_integer(token: &str) -> Option<i64> {
+    if let Ok(value) = token.parse::<i64>() {
+        return Some(value);
+    }
+    let negative = token.starts_with('-');
+    let unsigned = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((base, power)) => (base, power.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    let len = whole.len() + fraction.len();
+    if len == 0 || !digits.clone().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    if digits.clone().all(|digit| digit == b'0') {
+        return Some(0);
+    }
+    // A shifted decimal point may discard only trailing zeroes.
+    let point = usize::try_from((whole.len() as i64).checked_add(exponent)?).ok()?;
+    if digits.clone().skip(point).any(|digit| digit != b'0') {
+        return None;
+    }
+    let zeros = u32::try_from(point.saturating_sub(len)).ok()?;
+    let scale = 10_i64.checked_pow(zeros)?;
+    // Accumulate with the original sign so i64::MIN is representable.
+    let mut value = 0_i64;
+    for digit in digits.take(point) {
+        let n = i64::from(digit - b'0');
+        value = value
+            .checked_mul(10)?
+            .checked_add(if negative { -n } else { n })?;
+    }
+    value.checked_mul(scale)
+}
+
+#[test]
+fn decimal_integer_checks_exact_boundaries_and_exponents() {
+    for (text, expected) in [
+        ("9223372036854775807.0", Some(i64::MAX)),
+        ("-92233720368547758080e-1", Some(i64::MIN)),
+        ("9223372036854775808.0", None),
+        ("-9223372036854775809.0", None),
+        ("9007199254740993.0", Some(9007199254740993)),
+        ("+.25E+2", Some(25)),
+        ("-0.00e-123", Some(0)),
+        ("1e1000000000", None),
+        ("1e-1000000000", None),
+        ("1.1.0", None),
+        ("--1", None),
+        (".", None),
+    ] {
+        assert_eq!(decimal_integer(text), expected, "{text}");
+    }
+}

@@ -366,11 +366,7 @@ pub(crate) fn check_value(
         DbcAttributeKind::Int { min, max } | DbcAttributeKind::Hex { min, max } => {
             // Integer attributes are sometimes written with a fraction of zero.
             let value = parse_int(raw)
-                .or_else(|| {
-                    parse_float(raw)
-                        .filter(|value| value.fract() == 0.0 && value.abs() < 9.0e15)
-                        .map(|value| value as i64)
-                })
+                .or_else(|| super::decimal_integer(raw))
                 .ok_or(AttributeIssue::Invalid)?;
             if (*min != 0 || *max != 0) && !(*min..=*max).contains(&value) {
                 return Err(AttributeIssue::Invalid);
