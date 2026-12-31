@@ -15,8 +15,7 @@ Replacement consent is separate from the exclusive diagnostic grant.
   configuration, absolute PID/default optimization/unrestricted extension,
   no predefined lists, lists numbered from zero, explicit supported event and prescaler.
   Each event has its own GET_DAQ_EVENT_INFO list limit. Fitting keeps
-  nonempty lists in request order up to that limit before applying global
-  memory limits. Excess signals return in `Fitted.left` for possible polling.
+  the fastest nonempty lists within that limit and the global memory limits. Excess signals return in `Fitted.left` for possible polling.
   Direct configuration rejects overbooking before FREE_DAQ.
   Event cycle/unit/priority/name length remain raw ECU facts.
 - Caller must have exclusive ownership of all ECU DAQ allocation and a
@@ -163,8 +162,10 @@ its own. Only the protocol, the ECU and the bus limit a measurement.
   data bytes of Classic CAN.
 - **Room.** `PreparedDaq::fit` reduces the lists to what fits: the packet
   identifiers, the entry sizes the ECU reported and what it refused before. The
-  slowest list gives up its signals first; an event without a known period
-  counts as slowest.
+  effective sampling period is the ECU event period multiplied by the list
+  prescaler. A 10 ms event sampled every cycle takes precedence over a 1 ms
+  event sampled every 20 cycles. Ties follow request order. Unknown periods
+  come last. Surviving lists keep their original order with contiguous IDs.
 - **Refused allocation.** If the ECU answers `ALLOC_DAQ`, `ALLOC_ODT` or
   `ALLOC_ODT_ENTRY` with `ERR_MEMORY_OVERFLOW` or `ERR_OUT_OF_RANGE`, the
   session notes how much was accepted and begins again with `FREE_DAQ`. Every
