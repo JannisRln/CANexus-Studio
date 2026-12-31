@@ -13,7 +13,11 @@ Replacement consent is separate from the exclusive diagnostic grant.
   resolution, selected event discovery, then fresh GET_STATUS evidence.
   Require byte address granularity, DAQ unprotected and inactive, dynamic
   configuration, absolute PID/default optimization/unrestricted extension,
-  no predefined lists, one list 0, explicit supported event and prescaler.
+  no predefined lists, lists numbered from zero, explicit supported event and prescaler.
+  Each event has its own GET_DAQ_EVENT_INFO list limit. Fitting keeps
+  nonempty lists in request order up to that limit before applying global
+  memory limits. Excess signals return in `Fitted.left` for possible polling.
+  Direct configuration rejects overbooking before FREE_DAQ.
   Event cycle/unit/priority/name length remain raw ECU facts.
 - Caller must have exclusive ownership of all ECU DAQ allocation and a
   drained transport boundary. Explicit exclusive consent is mandatory

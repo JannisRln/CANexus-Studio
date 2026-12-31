@@ -1838,6 +1838,20 @@ mod prepared_tests {
             },
             signals: vec![9],
         };
+        // GET_DAQ_EVENT_INFO reported one list for the fast event. A
+        // rejected plan must leave the session ready for a valid allocation.
+        let mut excess = slow.clone();
+        excess.spec.event = fast.spec.event;
+        let overbooked = [fast.clone(), excess];
+        let fitted = plan
+            .fit(&session, &overbooked, &plan.pointers(), ID)
+            .unwrap();
+        assert_eq!(fitted.left, [9]);
+        assert_eq!(fitted.lists.len(), 1);
+        assert!(plan
+            .begin(&mut session, &overbooked, &plan.pointers(), ID, true)
+            .is_err());
+
         // No target twice, lists numbered in order, known events.
         for invalid in [
             vec![slow.clone(), fast.clone()],

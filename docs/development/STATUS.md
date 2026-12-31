@@ -3008,3 +3008,7 @@ Codex on feat/dev-039-uds-transactions, base 667d2a1. Owns the UDS plugin, captu
 
 - Linux: 6 plugin tests, 1309 Studio binary tests (13 ignored by default), all 9 separately selected native mock capture tests, formatting, plugin Clippy, project state and 10 workspace GUI checks passed. The mock verified a six-frame exchange and an explicitly queued DTC count request with channel and disarm refusals.
 - [Limits and next checks](DEV-039-uds-diagnostics-panel.md#hardware-transactions-and-built-in-plugin). Verify candidate CI, native interaction and an authorized physical bench. Independent of the virtual editor changes in #571.
+
+## DEV-017 · XCP DAQ event capacity (REQ-XCP-UX-013)
+
+In Progress. Codex, branch `fix/DEV-017-xcp-event-limits`, base `7b007e4`. Owns canexus-core dynamic DAQ fitting and transaction validation against existing GET_DAQ_EVENT_INFO facts. No hardware dependency. Workspace CI and integration pending.
