@@ -3011,4 +3011,8 @@ Codex on feat/dev-039-uds-transactions, base 667d2a1. Owns the UDS plugin, captu
 
 ## DEV-017 · XCP DAQ event capacity (REQ-XCP-UX-013)
 
-In Progress. Codex, branch `fix/DEV-017-xcp-event-limits`, base `7b007e4`. Owns canexus-core dynamic DAQ fitting and transaction validation against existing GET_DAQ_EVENT_INFO facts. No hardware dependency. Workspace CI and integration pending.
+In Progress. Codex, branch `fix/DEV-017-xcp-event-limits`, base `7b007e4`. Owns canexus-core dynamic DAQ fitting and transaction validation against existing GET_DAQ_EVENT_INFO facts. No hardware dependency. Merged in #689 at `64b4580` after all four workflows passed on `5801878`.
+
+## DEV-017 · XCP DAQ effective sampling periods (REQ-XCP-UX-013)
+
+In Progress. Codex, branch `fix/DEV-017-xcp-effective-rate`, base `64b4580`. Core dynamic DAQ fitting and tests. Depends on #689. Verify per-event and global list and packet pressure with prescalers. Workspace and native CI pending.

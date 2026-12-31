@@ -418,13 +418,26 @@ pub(super) fn fit(
         return Err(daq::Error::UnsupportedProfile);
     }
     let targets: HashMap<u64, &Target> = targets.iter().map(|t| (t.id, t)).collect();
-    let period = |event: u16| {
-        let info = events.iter().find(|info| info.event == event);
-        info.and_then(|info| info.period_ns()).unwrap_or(u64::MAX)
-    };
-    let mut keep: Vec<(ListSpec, Vec<Vec<u64>>)> = Vec::new();
+    // Allocate fastest first, then rebuild the result in request order.
+    // Unknown periods rank last. Cycle and prescaler are both at most 255.
+    let mut ranked: Vec<_> = requests.iter().collect();
+    ranked.sort_by_cached_key(|request| {
+        let spec = request.spec;
+        events
+            .iter()
+            .find(|info| info.event == spec.event)
+            .and_then(|info| info.period_ns())
+            .map(|period| period * u64::from(spec.prescaler))
+            .unwrap_or(u64::MAX)
+    });
+    let mut packets_left = room.packets.min(usize::from(processor.max_pid()) + 1);
+    let mut lists_left = room.lists;
+    let mut kept = HashSet::new();
     let mut used = HashMap::new();
-    for request in requests {
+    for request in ranked {
+        if lists_left == 0 || packets_left == 0 {
+            break;
+        }
         let members: Vec<&Target> = request
             .signals
             .iter()
@@ -444,36 +457,18 @@ pub(super) fn fit(
             request.spec.timestamp,
         )?;
         let (entries, _) = pack(&members, capacity, timestamp, resolution)?;
-        let packets = entries
-            .iter()
-            .map(|odt| odt.iter().map(|entry| entry.signal).collect())
-            .collect();
-        keep.push((request.spec, packets));
+        // A partially fitting list retains its first packets.
+        let count = packets_left.min(entries.len());
+        kept.extend(
+            entries
+                .iter()
+                .take(count)
+                .flatten()
+                .map(|entry| entry.signal),
+        );
+        packets_left -= count;
+        lists_left -= 1;
     }
-    let packets = room.packets.min(usize::from(processor.max_pid()) + 1);
-    let slowest = |keep: &[(ListSpec, Vec<Vec<u64>>)]| {
-        (0..keep.len()).max_by_key(|&index| (period(keep[index].0.event), index))
-    };
-    while keep.len() > room.lists {
-        let Some(index) = slowest(&keep) else { break };
-        keep.remove(index);
-    }
-    loop {
-        let total: usize = keep.iter().map(|(_, packets)| packets.len()).sum();
-        let Some(index) = slowest(&keep).filter(|_| total > packets) else {
-            break;
-        };
-        // Later packets never decide where a signal of an earlier one goes.
-        let list = &mut keep[index].1;
-        list.truncate(list.len().saturating_sub(total - packets));
-        if list.is_empty() {
-            keep.remove(index);
-        }
-    }
-    let kept: HashSet<u64> = keep
-        .iter()
-        .flat_map(|(_, packets)| packets.iter().flatten().copied())
-        .collect();
     let mut fitted = Fitted::default();
     for request in requests {
         let (signals, left): (Vec<u64>, Vec<u64>) =
@@ -814,6 +809,76 @@ mod tests {
         let result = fitted(&[list(0, 1..=3)], &targets, Room::default());
         assert_eq!(result.lists[0].signals, [1, 2]);
         assert_eq!(result.left, [3]);
+    }
+
+    #[test]
+    fn effective_period_decides_list_and_packet_pressure() {
+        let targets: Vec<_> = (1..=4).map(|id| target(id, Width::Four)).collect();
+        let mut lists = [list(0, 1..=2), list(2, 3..=4)];
+        lists[0].spec.prescaler = 20; // 1 ms every 20 cycles is slower than 10 ms.
+        let one = fitted(
+            &lists,
+            &targets,
+            Room {
+                lists: 1,
+                packets: 4,
+            },
+        );
+        assert_eq!(one.left, [1, 2]);
+        assert_eq!(one.lists[0].spec.event, 2);
+        assert_eq!(one.lists[0].spec.list, 0);
+        let partial = fitted(
+            &lists,
+            &targets,
+            Room {
+                lists: 2,
+                packets: 3,
+            },
+        );
+        assert_eq!(partial.left, [2]);
+        assert_eq!(partial.lists[0].signals, [1]);
+        assert_eq!(partial.lists[0].spec.prescaler, 20);
+        assert_eq!(partial.lists[1].signals, [3, 4]);
+
+        // Same effective rate, different event periods. Request order wins.
+        lists[0].spec.prescaler = 10;
+        lists.reverse();
+        assert_eq!(
+            fitted(
+                &lists,
+                &targets,
+                Room {
+                    lists: 1,
+                    packets: 4
+                }
+            )
+            .left,
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn effective_period_decides_event_slots_but_unknown_periods_stay_last() {
+        let targets: Vec<_> = (1..=3).map(|id| target(id, Width::Four)).collect();
+        let mut lists = [list(0, 1..=1), list(0, 2..=2), list(1, 3..=3)];
+        lists[0].spec.prescaler = 3;
+        assert_eq!(fitted(&lists, &targets, Room::default()).left, [1]);
+        let events = [event(0, 0), event(1, 100)];
+        lists[2].spec.prescaler = u8::MAX;
+        let result = fit(
+            CONNECTION,
+            PROCESSOR,
+            RESOLUTION,
+            &events,
+            &lists,
+            &targets,
+            Room {
+                lists: 1,
+                packets: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.left, [1, 2]);
     }
 
     #[test]
