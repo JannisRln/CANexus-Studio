@@ -144,6 +144,7 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics").least(36, 8),
+    Builtin::new("builtin.odx", "ODX Browser").least(32, 9),
     Builtin::new(GENERATOR_KIND, "Interactive Generator"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
@@ -165,6 +166,7 @@ fn search_words(kind: &str) -> &'static str {
         "builtin.canopen" => "nmt sdo pdo eds dcf heartbeat emergency",
         NETWORK_KIND => "ecu address claim pgn",
         DIAGNOSTICS_KIND => "dm1 dm2 dtc spn fmi trouble codes faults",
+        "builtin.odx" => "uds pdx odx-d rdbi readdatabyidentifier did ecu parameters",
         "builtin.diagnostics" => "uds iso-tp isotp ecu did vin dtc trouble codes faults",
         GENERATOR_KIND => "simulate cyclic signals",
         "builtin.send" => "send raw frame message cyclic",
@@ -193,7 +195,7 @@ pub(crate) fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
         "builtin.xcp.preview" => ToolbarIcon::Plot,
-        "builtin.signals" => ToolbarIcon::Tree,
+        "builtin.signals" | "builtin.odx" => ToolbarIcon::Tree,
         "builtin.canopen" | NETWORK_KIND => ToolbarIcon::Network,
         "builtin.xcp.symbols" => ToolbarIcon::Search,
         "builtin.diagnostics" | DIAGNOSTICS_KIND => ToolbarIcon::Pulse,
@@ -629,6 +631,7 @@ fn static_kind(panel: Panel) -> Option<&'static str> {
         Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
         Panel::Inspector => "builtin.inspector",
         Panel::Diagnostics => "builtin.diagnostics",
+        Panel::Odx => "builtin.odx",
         Panel::Canopen => "builtin.canopen",
         Panel::Signals => "builtin.signals",
         Panel::Plot => "builtin.graphics",
@@ -643,6 +646,7 @@ fn static_kind(panel: Panel) -> Option<&'static str> {
 fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
     [
         Panel::Diagnostics,
+        Panel::Odx,
         Panel::Canopen,
         Panel::Signals,
         Panel::Plot,
@@ -4355,6 +4359,27 @@ mod tests {
             let panels: HashSet<_> = pages.bindings.iter().map(Binding::panel).collect();
             assert_eq!(panels.len(), 2, "{kind}");
         }
+    }
+
+    #[test]
+    fn odx_browser_and_diagnostics_have_separate_slots_after_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut pages, _, _) = ProjectPages::open(None, path.to_path_buf()).unwrap();
+        pages.apply(pages.first_page_command()).unwrap();
+        for kind in ["builtin.diagnostics", "builtin.odx"] {
+            pages
+                .apply(pages.builtin_widget_command(kind).unwrap())
+                .unwrap();
+        }
+        let (restored, _, _) =
+            ProjectPages::open(Some(pages.model().clone()), path.to_path_buf()).unwrap();
+        assert_eq!(restored.only_panel("builtin.odx"), Some(Panel::Odx));
+        assert_eq!(
+            restored.only_panel("builtin.diagnostics"),
+            Some(Panel::Diagnostics)
+        );
+        assert!(restored.builtin_widget_unavailable("builtin.odx").is_some());
     }
 
     #[test]

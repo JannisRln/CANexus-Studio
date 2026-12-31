@@ -540,6 +540,7 @@ enum PanelId {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Odx,
     Canopen,
     Signals,
     Plot,
@@ -557,6 +558,7 @@ impl From<Panel> for PanelId {
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
             Panel::Diagnostics => Self::Diagnostics,
+            Panel::Odx => Self::Odx,
             Panel::Canopen => Self::Canopen,
             Panel::Signals => Self::Signals,
             Panel::Plot => Self::Plot,
@@ -576,6 +578,7 @@ impl From<PanelId> for Panel {
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
             PanelId::Diagnostics => Self::Diagnostics,
+            PanelId::Odx => Self::Odx,
             PanelId::Canopen => Self::Canopen,
             PanelId::Signals => Self::Signals,
             PanelId::Plot => Self::Plot,
@@ -1080,7 +1083,7 @@ mod tests {
                 axis: SplitAxis::Vertical,
                 size: SplitSize::Ratio(0.6),
                 first: Box::new(Node::Tabs {
-                    panels: vec![Panel::Inspector, Panel::Diagnostics],
+                    panels: vec![Panel::Inspector, Panel::Diagnostics, Panel::Odx],
                     active: 1,
                 }),
                 second: Box::new(Node::Tabs {

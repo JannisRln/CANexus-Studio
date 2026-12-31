@@ -15,6 +15,8 @@ struct Profile {
     catalog: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     favorites: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    polling_ms: BTreeMap<String, u64>,
     transport: Target,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: BTreeMap<String, String>,
@@ -71,6 +73,20 @@ impl Profile {
                 "Use a profile ID starting with a lowercase letter and a nonempty name".into(),
             );
         }
+        if self.polling_ms.len() > 64
+            || self.polling_ms.iter().any(|(did, ms)| {
+                did.len() != 4
+                    || !did
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+                    || !sampling::RATES.contains(ms)
+            })
+        {
+            return Err(
+                "Expected up to 64 uppercase four-digit DIDs with supported polling intervals"
+                    .into(),
+            );
+        }
         self.transport.validate()?;
         if !channels.contains(&self.transport.channel) {
             return Err(format!("Missing channel {}", self.transport.channel));
@@ -104,7 +120,7 @@ impl Profile {
 #[derive(Default)]
 pub(super) struct Profiles {
     home: Option<Home>,
-    channels: Vec<String>,
+    pub(super) channels: Vec<String>,
     files: BTreeMap<String, String>,
     entries: BTreeMap<String, Result<Profile, String>>,
     active: Option<String>,
@@ -118,7 +134,7 @@ pub(super) struct Profiles {
 }
 
 impl Profiles {
-    fn follow(&mut self, project: &ProjectUi) {
+    pub(super) fn follow(&mut self, project: &ProjectUi) {
         let Some(open) = project.open_project() else {
             *self = Self::default();
             return;
@@ -161,6 +177,31 @@ impl Profiles {
         {
             self.active = None;
         }
+    }
+
+    pub(super) fn ecu(&self) -> Option<&str> {
+        self.active().map(|p| p.id.as_str())
+    }
+
+    pub(super) fn interval(&self, did: u16) -> u64 {
+        self.active()
+            .and_then(|p| p.polling_ms.get(&format!("{did:04X}")))
+            .copied()
+            .unwrap_or(500)
+    }
+
+    pub(super) fn stage_interval(
+        &mut self,
+        project: &mut ProjectUi,
+        did: u16,
+        ms: u64,
+    ) -> Result<(), String> {
+        let mut profile = self
+            .active()
+            .ok_or("Select an ECU profile in Diagnostics")?
+            .clone();
+        profile.polling_ms.insert(format!("{did:04X}"), ms);
+        self.stage(project, profile)
     }
 
     fn active(&self) -> Option<&Profile> {
@@ -259,6 +300,11 @@ impl DiagnosticsPanel {
             name: state.name.trim().into(),
             catalog,
             favorites,
+            polling_ms: state
+                .active()
+                .filter(|_| update)
+                .map(|p| p.polling_ms.clone())
+                .unwrap_or_default(),
             transport: self.bus.profile_target(&state.channels)?,
             requests: if update {
                 state.active().ok_or("Missing profile")?.requests.clone()
@@ -527,6 +573,24 @@ mod tests {
         include_str!("../../assets/demo-project/canexus/diagnostics/demo_ecu.toml");
     fn demo() -> Profile {
         toml::from_str(PROFILE).unwrap()
+    }
+
+    #[test]
+    fn polling_preferences_are_inert_and_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::from(dir.path());
+        let channels = ["can1_powertrain".to_owned()];
+        let mut profile = demo();
+        profile.polling_ms.insert("0100".into(), 100);
+        let text = toml::to_string(&profile).unwrap();
+        let restored: Profile = toml::from_str(&text).unwrap();
+        restored.validate("demo_ecu", &home, &channels).unwrap();
+        assert_eq!(restored.polling_ms["0100"], 100);
+        assert!(!text.contains("armed"));
+        for (key, ms) in [("0100", 0), ("FFFF", 1), ("abc0", 100), ("0", 500)] {
+            profile.polling_ms = BTreeMap::from([(key.into(), ms)]);
+            assert!(profile.validate("demo_ecu", &home, &channels).is_err());
+        }
     }
 
     #[test]

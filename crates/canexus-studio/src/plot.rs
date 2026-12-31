@@ -445,6 +445,7 @@ pub(crate) enum SignalBinding {
     Xcp(canexus_core::measurement::xcp::XcpSignalReference),
     Canopen(#[serde(with = "crate::channel_names::canopen")] CanopenSignal),
     Computed(ComputedBinding),
+    Uds(canexus_core::measurement::UdsSignalKey),
 }
 
 /// A computed signal of the project.
@@ -461,6 +462,12 @@ impl SignalBinding {
             Self::Dbc(binding) => binding.valid(),
             Self::Xcp(_) => true,
             Self::Canopen(signal) => CanopenSignalKey::new(signal.clone()).is_some(),
+            Self::Uds(signal) => {
+                [&signal.ecu, &signal.source, &signal.field, &signal.layout]
+                    .into_iter()
+                    .all(|text| !text.trim().is_empty() && text.len() <= 4096)
+                    && signal.unit.len() <= 1024
+            }
             Self::Computed(signal) => canexus_project::valid_page_name(&signal.computed),
         }
     }
@@ -494,6 +501,10 @@ impl SignalBinding {
                 signal.index,
                 signal.subindex,
                 signal.name
+            ),
+            Self::Uds(signal) => format!(
+                "UDS · {} · {} · 0x{:04X} · {}",
+                signal.ecu, signal.source, signal.did, signal.field
             ),
             Self::Computed(signal) => format!("Computed · {}", signal.computed),
         }
@@ -694,9 +705,10 @@ impl PlotPreferences {
             .iter()
             .filter_map(|binding| match binding {
                 SignalBinding::Xcp(signal) => ecus.key(signal),
-                SignalBinding::Dbc(_) | SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
-                    None
-                }
+                SignalBinding::Dbc(_)
+                | SignalBinding::Canopen(_)
+                | SignalBinding::Uds(_)
+                | SignalBinding::Computed(_) => None,
             })
             .collect()
     }

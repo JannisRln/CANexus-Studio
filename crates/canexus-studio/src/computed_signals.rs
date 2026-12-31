@@ -283,6 +283,9 @@ impl ComputedSignals {
                     signal: dbc.signal.clone(),
                 })
             }
+            SignalBinding::Uds(_) => {
+                return Err("On-demand UDS reads cannot be used in a formula or trigger.".into())
+            }
             SignalBinding::Xcp(xcp) => ComputedInput::Xcp(xcp.clone()),
             SignalBinding::Canopen(signal) => ComputedInput::Canopen(CanopenReference::new(
                 signal,

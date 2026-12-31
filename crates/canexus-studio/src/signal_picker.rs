@@ -283,6 +283,9 @@ impl SignalPicker {
                             !self.ecu_only && Some(signal.computed.as_str()) != own
                         }
                         SignalBinding::Xcp(_) => true,
+                        SignalBinding::Uds(_) => {
+                            !self.ecu_only && matches!(self.target, PickerTarget::Panel(_))
+                        }
                         SignalBinding::Dbc(_) | SignalBinding::Canopen(_) => !self.ecu_only,
                     });
                     choices.extend(usable.enumerate().map(|(index, one)| Choice {

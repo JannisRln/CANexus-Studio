@@ -60,9 +60,11 @@ enum Role {
 
 fn role(kind: &str) -> Role {
     match kind {
-        "builtin.signals" | "builtin.xcp.symbols" | "builtin.canopen" | NETWORK_KIND => {
-            Role::Explorer
-        }
+        "builtin.signals"
+        | "builtin.odx"
+        | "builtin.xcp.symbols"
+        | "builtin.canopen"
+        | NETWORK_KIND => Role::Explorer,
         "builtin.inspector" | DIFFERENCE_KIND => Role::Detail,
         "builtin.send"
         | GENERATOR_KIND
@@ -406,6 +408,17 @@ mod tests {
         let groups = docked_groups(&model.pages()[0]);
         assert!(group_of(&groups, &trace).width > group_of(&groups, &explorer).width);
         assert_eq!(groups[0].widgets, [explorer], "the explorer stays left");
+    }
+
+    #[test]
+    fn odx_browser_docks_beside_the_plot_for_dragging_parameters() {
+        let mut model = empty();
+        let plot = add(&mut model, "builtin.graphics", Placement::Automatic);
+        let browser = add(&mut model, "builtin.odx", Placement::Automatic);
+        let groups = docked_groups(&model.pages()[0]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].widgets, [browser]);
+        assert_eq!(groups[1].widgets, [plot]);
     }
 
     #[test]

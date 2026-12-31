@@ -217,41 +217,111 @@ impl Field {
                 Ok(String::from_utf8_lossy(bytes).into_owned())
             }
             Kind::Bytes => Ok(crate::diagnostics::hex(bytes)),
-            Kind::Integer {
+            Kind::Integer { .. } => self.number(bytes).map(|value| value.to_string()),
+        }
+    }
+
+    fn number(&self, bytes: &[u8]) -> Parsed<f64> {
+        let Kind::Integer {
+            signed,
+            little,
+            scale,
+        } = &self.kind
+        else {
+            return Err("Not a numeric field");
+        };
+        let mut raw = 0_i64;
+        for (i, &byte) in bytes.iter().enumerate() {
+            let index = if *little { i } else { bytes.len() - 1 - i };
+            raw |= i64::from(byte) << (8 * index);
+        }
+        let bits = bytes.len() * 8;
+        if *signed && raw & (1 << (bits - 1)) != 0 {
+            raw -= 1 << bits;
+        }
+        let Some(scale) = scale else {
+            return Ok(raw as f64);
+        };
+        if scale.lower.is_some_and(|min| raw < min) || scale.upper.is_some_and(|max| raw > max) {
+            return Err("Value outside scale interval");
+        }
+        let physical = (scale.offset + scale.slope * raw as f64) / scale.denominator;
+        if !physical.is_finite() {
+            return Err("Conversion overflow");
+        }
+        Ok(physical)
+    }
+}
+
+impl Layout {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|field| field.name.as_str())
+    }
+
+    // Only numeric fields with an unambiguous short name can be rebound.
+    pub(crate) fn keys<'a>(
+        &'a self,
+        ecu: &'a str,
+        source: &'a str,
+        did: u16,
+    ) -> impl Iterator<Item = canexus_core::measurement::UdsSignalKey> + 'a {
+        let size = self.size();
+        let mut offset = 0;
+        self.0.iter().filter_map(move |f| {
+            let at = offset;
+            offset += f.len;
+            let Kind::Integer {
                 signed,
                 little,
                 scale,
-            } => {
-                let mut raw = 0_i64;
-                for (i, &byte) in bytes.iter().enumerate() {
-                    let index = if *little { i } else { bytes.len() - 1 - i };
-                    raw |= i64::from(byte) << (8 * index);
-                }
-                let bits = bytes.len() * 8;
-                if *signed && raw & (1 << (bits - 1)) != 0 {
-                    raw -= 1 << bits;
-                }
-                let Some(scale) = scale else {
-                    return Ok(raw.to_string());
-                };
-                if scale.lower.is_some_and(|min| raw < min)
-                    || scale.upper.is_some_and(|max| raw > max)
-                {
-                    return Err("Value outside scale interval");
-                }
-                let physical = (scale.offset + scale.slope * raw as f64) / scale.denominator;
-                if !physical.is_finite() {
-                    return Err("Conversion overflow");
-                }
-                Ok(physical.to_string())
+            } = &f.kind
+            else {
+                return None;
+            };
+            if self.names().filter(|&n| n == f.name).count() != 1 {
+                return None;
             }
+            let mut layout = format!("v1/{size}/{at}/{}/{signed}/{little}", f.len);
+            if let Some(s) = scale {
+                layout += &format!(
+                    "/{}/{}/{}/{:?}/{:?}",
+                    s.offset, s.slope, s.denominator, s.lower, s.upper
+                );
+            }
+            Some(canexus_core::measurement::UdsSignalKey {
+                ecu: ecu.into(),
+                source: source.into(),
+                did,
+                field: f.name.clone(),
+                unit: f.unit.clone(),
+                layout,
+            })
+        })
+    }
+
+    fn size(&self) -> usize {
+        self.0.iter().map(|f| f.len).sum()
+    }
+
+    pub(crate) fn sample(&self, name: &str, data: &[u8]) -> Option<f64> {
+        if data.len() != self.size() {
+            return None;
         }
+        let mut rest = data;
+        for field in &self.0 {
+            let (bytes, tail) = rest.split_at(field.len);
+            if field.name == name {
+                return field.number(bytes).ok();
+            }
+            rest = tail;
+        }
+        None
     }
 }
 
 impl Layout {
     pub(crate) fn decode(&self, data: &[u8]) -> Parsed<Vec<String>> {
-        if data.len() != self.0.iter().map(|f| f.len).sum::<usize>() {
+        if data.len() != self.size() {
             return Err("Unexpected response length");
         }
         let mut rest = data;

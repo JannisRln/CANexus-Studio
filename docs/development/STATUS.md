@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-039 / DEV-032 — ODX measurement bindings
+
+- In Progress, Codex, `feat/DEV-039-odx-signals` from 64b4580. Own diagnostics catalog and polling, measurement runtime and widget bindings, desktop panel registration. Depends on DEV-037/039 and ADR-008. REQ-DIAG-007/010, REQ-SIG-005/006/009. [Plot ODX values](DEV-039-uds-diagnostics-panel.md#plot-odx-values) documents explicit shared reads, inert project restore and the offline example.
+- Linux evidence on the branch: Core unit tests (443 passed, 27 ignored), project state check passed. Verify the complete desktop and workspace on the PR. Physical ECU behavior and precise clock synchronization remain unqualified.
+
 ## DEV-032 — One time under the pointer in all plots, age of the values at the cursor (2026-12-30)
 
 - In Progress; owner/session: Claude Code session (owner request: continue the open P1 tasks); branch `claude/eloquent-albattani-bf1k73`; base `232954ec`; PR #685. Owned scope: the shared time in `signals.rs`, `plot.rs` and `xy_plot.rs`; the legend values in `plot.rs`; `inspector_diff.rs`. REQ-WORK-006 (partial), REQ-VIEW-007, REQ-TRACE-036, REQ-TRACE-037.

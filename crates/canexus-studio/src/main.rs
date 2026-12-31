@@ -167,6 +167,7 @@ enum Panel {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Odx,
     Canopen,
     Signals,
     Plot,
@@ -185,6 +186,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
         Panel::Diagnostics => "Diagnostics",
+        Panel::Odx => "ODX Browser",
         Panel::Canopen => "CANopen",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
@@ -1199,6 +1201,7 @@ impl DockContent<Panel> for Panels<'_> {
                     self.project,
                 );
             }
+            Panel::Odx => self.diagnostics.show_odx(ui, self.project),
             Panel::Canopen => self.canopen.show(
                 ui,
                 (
@@ -1210,7 +1213,11 @@ impl DockContent<Panel> for Panels<'_> {
                 self.tx.as_ref(),
                 self.canopen_service.as_ref(),
             ),
-            Panel::Signals => self.signals.show_explorer(ui),
+            Panel::Signals => {
+                self.signals.show_explorer_with_uds(ui, |ui, search| {
+                    self.diagnostics.explorer(ui, self.project, search)
+                });
+            }
             Panel::Plot => {
                 self.signals.show_plot(ui);
                 if let Some(request) = self.signals.take_inspection() {
@@ -1365,6 +1372,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
             Panel::Diagnostics => "Diagnostics",
+            Panel::Odx => "ODX Browser",
             Panel::Canopen => "CANopen",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
@@ -1384,6 +1392,7 @@ fn panel_kind(panel: &Panel) -> &'static str {
         Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
         Panel::Inspector => "builtin.inspector",
         Panel::Diagnostics => "builtin.diagnostics",
+        Panel::Odx => "builtin.odx",
         Panel::Canopen => "builtin.canopen",
         Panel::Signals => "builtin.signals",
         Panel::Plot => "builtin.graphics",
@@ -6059,6 +6068,18 @@ const COMMANDS: &[Command] = &[
         keywords: "redock panel window",
     },
     Command {
+        id: CommandId::FloatPanel(Panel::Odx),
+        name: "float.odx",
+        label: "Float ODX Browser",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Odx),
+        name: "dock.odx",
+        label: "Dock ODX Browser",
+        keywords: "redock panel window",
+    },
+    Command {
         id: CommandId::FloatPanel(Panel::Canopen),
         name: "float.canopen",
         label: "Float CANopen",
@@ -8539,6 +8560,7 @@ impl App {
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Odx, "Hide ODX Browser", "Show ODX Browser"),
             (Panel::Canopen, "Hide CANopen", "Show CANopen"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
@@ -10238,6 +10260,7 @@ impl App {
             Panel::ComparisonTrace => &mut self.comparison_trace,
             Panel::Inspector
             | Panel::Diagnostics
+            | Panel::Odx
             | Panel::Canopen
             | Panel::Signals
             | Panel::Plot
@@ -11431,6 +11454,13 @@ impl eframe::App for App {
         if tx.is_none() {
             self.send.reset_session();
         }
+        self.diagnostics.update_sampling(
+            ui,
+            &raw_snapshot,
+            tx.as_ref(),
+            &mut self.project,
+            &mut self.signals,
+        );
         let live_trigger_link = self
             .capture
             .as_ref()
@@ -12911,6 +12941,8 @@ mod tests {
         for (query, kind) in [
             ("uds", "builtin.diagnostics"),
             ("iso-tp", "builtin.diagnostics"),
+            ("pdx", "builtin.odx"),
+            ("rdbi", "builtin.odx"),
             ("sdo", "builtin.canopen"),
             ("dm1", "builtin.j1939.diagnostics"),
             ("oscilloscope", "builtin.graphics"),

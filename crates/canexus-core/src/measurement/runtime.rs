@@ -58,6 +58,7 @@ pub mod catalog;
 pub mod computed;
 pub mod script;
 mod transfers;
+mod uds;
 pub mod watch;
 use catalog::{build_catalog, DbcSet, FrameMatch};
 use computed::{ComputedSet, Held};
@@ -178,6 +179,11 @@ impl SeriesMeta {
             .message_name
             .capacity()
             .saturating_add(self.unit.capacity())
+            .saturating_add(self.key.as_uds().map_or(0, |key| {
+                [&key.ecu, &key.source, &key.field, &key.unit, &key.layout]
+                    .into_iter()
+                    .fold(0usize, |n, s| n.saturating_add(s.capacity()))
+            }))
             .saturating_add(self.key.as_dbc().map_or(0, |dbc| dbc.signal.capacity()))
             .saturating_add(
                 self.key
@@ -462,9 +468,19 @@ pub struct Bus {
 }
 
 impl Bus {
+    // Diagnostic responses can span multiple frames or be simulated locally.
+    // The full ECU route belongs to the field key, not a guessed CAN channel.
+    const UDS: Self = Self {
+        source: u64::MAX,
+        channel: u32::MAX,
+    };
+
     /// Short label such as `CAN 1 (source 1)` for channel 0 of source 1.
     #[must_use]
     pub fn label(self) -> String {
+        if self == Self::UDS {
+            return "UDS".into();
+        }
         let channel = catalog::ChannelScope::Channel(self.channel).label();
         format!("{channel} (source {})", self.source)
     }
@@ -554,6 +570,7 @@ pub struct StoreState {
     /// Like `newest_t`, but of frames only.
     newest_frame_t: Option<f64>,
     last_frame: Option<Instant>,
+    diagnostics: Option<uds::Session>,
     revision: u64,
     data_generation: u64,
     /// Signals selected so far; unlike `revision` it ignores removed ones.
@@ -607,6 +624,7 @@ impl StoreState {
             newest_stamp: None,
             newest_frame_t: None,
             last_frame: None,
+            diagnostics: None,
             revision: 0,
             data_generation: 0,
             added: 0,
@@ -753,6 +771,9 @@ impl StoreState {
     /// selection does not authorize or start a new acquisition.
     #[must_use]
     pub fn object_available(&self, key: &SignalKey) -> bool {
+        if key.as_uds().is_some() {
+            return self.series.iter().any(|series| &series.meta.key == key);
+        }
         if key.as_canopen().is_some() {
             return self.frame_source(key).is_some();
         }
@@ -995,10 +1016,18 @@ impl StoreState {
         self.counters
     }
 
-    /// Data time of the newest frame seen since the epoch start.
+    /// Latest diagnostic observation when it leads the frame timeline.
+    fn diagnostic_head(&self) -> Option<(f64, Instant)> {
+        self.diagnostics
+            .as_ref()?
+            .latest
+            .filter(|(t, _)| self.newest_t.is_none_or(|frame| *t >= frame))
+    }
+
+    /// Data time of the newest frame or diagnostic sample in this epoch.
     #[must_use]
     pub fn newest_time(&self) -> Option<f64> {
-        self.newest_t
+        self.diagnostic_head().map(|(t, _)| t).or(self.newest_t)
     }
 
     /// Whether `key` is selected.
@@ -1007,18 +1036,21 @@ impl StoreState {
         self.selection().iter().any(|meta| &meta.key == key)
     }
 
-    /// Age of the latest sample of `series` relative to the newest frame
+    /// Age of the latest sample of `series` relative to the newest observation
     /// (data time only).
     #[must_use]
     pub fn age_of(&self, series: &Series) -> Option<f64> {
         let latest = series.latest()?;
-        Some((self.newest_t? - latest.t).max(0.0))
+        Some((self.newest_time()? - latest.t).max(0.0))
     }
 
-    /// Wall-clock seconds since the decoder last saw any frame.
+    /// Wall-clock seconds since the latest observation on the timeline.
     #[must_use]
     pub fn idle_s(&self) -> f64 {
-        self.last_frame.map_or(0.0, |at| at.elapsed().as_secs_f64())
+        self.diagnostic_head()
+            .map(|(_, at)| at)
+            .or(self.last_frame)
+            .map_or(0.0, |at| at.elapsed().as_secs_f64())
     }
 
     /// Data-time age plus idle time, so a silent source also goes stale.
@@ -1126,6 +1158,7 @@ impl StoreState {
         self.counters.discontinuities = self.counters.discontinuities.saturating_add(1);
         for series in &mut self.series {
             if series.meta.key.as_xcp().is_none()
+                && series.meta.key.as_uds().is_none()
                 && source.is_none_or(|source| series.bus.source == source.get())
             {
                 series.gap_pending = true;
@@ -1147,6 +1180,7 @@ impl StoreState {
         self.script_signals.clear();
         self.newest_frame_t = None;
         self.last_frame = None;
+        self.diagnostics = None;
         self.reset_watches();
     }
 
@@ -1188,7 +1222,14 @@ impl StoreState {
         } else {
             self.artifact_revision
         };
-        let qualified = self.session.map(|session| MeasurementKey {
+        let owner = if key.as_uds().is_some() {
+            Some(MeasurementSessionId::Diagnostics(
+                self.diagnostics.as_ref()?.id,
+            ))
+        } else {
+            self.session
+        };
+        let qualified = owner.map(|session| MeasurementKey {
             source: MeasurementSourceId {
                 session,
                 source: SourceId::new(bus.source),

@@ -14,10 +14,12 @@ pub(super) struct Browser {
     pub(super) path: Option<std::path::PathBuf>,
     opening: Option<std::path::PathBuf>,
     loading: Option<JoinHandle<Result<odx::Catalog, String>>>,
-    catalog: odx::Catalog,
+    pub(super) catalog: odx::Catalog,
+    pub(super) revision: u64,
+    pub(super) ecu: String,
     error: Option<String>,
     search: String,
-    selected: Option<usize>,
+    pub(super) selected: Option<usize>,
     matches: Vec<usize>,
 }
 
@@ -95,25 +97,36 @@ impl Browser {
     }
 
     fn filter(&mut self) {
-        let term = self.search.trim().to_lowercase();
-        self.matches = self
-            .catalog
+        self.matches = self.find(&self.search);
+    }
+
+    pub(super) fn find(&self, search: &str) -> Vec<usize> {
+        let term = search.trim().to_lowercase();
+        self.catalog
             .rows
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
-                let text = format!("0x{:04X} {} {}", row.did, row.name, row.source).to_lowercase();
+                let mut text =
+                    format!("0x{:04X} {} {}", row.did, row.name, row.source).to_lowercase();
+                if let Ok(layout) = &row.layout {
+                    for field in layout.names() {
+                        text.push(' ');
+                        text.push_str(&field.to_lowercase());
+                    }
+                }
                 term.split_whitespace()
                     .all(|word| text.contains(word))
                     .then_some(i)
             })
-            .collect();
+            .collect()
     }
 
     fn finish(&mut self, result: Result<odx::Catalog, String>) {
         match result {
             Ok(catalog) => {
                 self.path = self.opening.take();
+                self.revision = self.revision.wrapping_add(1);
                 self.catalog = catalog;
                 self.selected = None;
                 self.error = None;

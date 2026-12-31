@@ -353,6 +353,46 @@ impl Bus {
         Some(number)
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    pub(crate) fn measurement_address(&self, channels: &[String]) -> Option<String> {
+        if self.all_ecus {
+            return None;
+        }
+        let route = self.route()?;
+        let channel = self.channel? as usize;
+        let name = channels
+            .get(channel)
+            .map_or_else(|| format!("#{}", channel + 1), Clone::clone);
+        if self
+            .everyone()
+            .is_some_and(|broadcast| broadcast.request == route.request)
+        {
+            return None;
+        }
+        let id = |id: CanId| {
+            if id.is_extended() {
+                format!("{:08X}", id.raw())
+            } else {
+                format!("{:03X}", id.raw())
+            }
+        };
+        let format = if !self.fd {
+            "CAN"
+        } else if self.bit_rate_switch {
+            "FD+BRS"
+        } else {
+            "FD"
+        };
+        Some(format!(
+            "{name} · {format} {} → {}",
+            id(route.request),
+            id(route.response)
+        ))
+    }
+
     pub(crate) fn is_broadcast(&self) -> bool {
         self.all_ecus
     }
@@ -716,6 +756,22 @@ mod tests {
         bus.resolve_profile_channel(&channels[..1]);
         assert!(bus.channel.is_none());
         assert!(bus.route().is_none());
+    }
+
+    #[test]
+    fn polling_never_accepts_functional_request_addresses() {
+        let mut bus = Bus {
+            channel: Some(0),
+            ..Bus::default()
+        };
+        assert!(bus.measurement_address(&[]).is_some());
+        bus.all_ecus = true;
+        assert!(bus.measurement_address(&[]).is_none());
+        bus.all_ecus = false;
+        for id in ["7DF", "18DB33F1"] {
+            bus.request = id.into();
+            assert!(bus.measurement_address(&[]).is_none());
+        }
     }
 
     #[test]
