@@ -514,7 +514,10 @@ fn result(cause: &Sample, reading: MeasurementReading, uncertainty_ns: Option<u6
         | SampleProvenance::XcpPoll {
             event_id, channel, ..
         } => (event_id.source, channel, Some(event_id)),
-        SampleProvenance::External {
+        SampleProvenance::Uds {
+            source, channel, ..
+        }
+        | SampleProvenance::External {
             source, channel, ..
         } => (source, channel, None),
         SampleProvenance::Computed {

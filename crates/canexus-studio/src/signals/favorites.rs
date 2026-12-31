@@ -48,6 +48,13 @@ impl SignalWorkspace {
                 (dbc.signal.clone(), parts.join(" · "))
             }
             SignalBinding::Xcp(xcp) => (xcp.symbol().path(), format!("ECU {}", xcp.ecu().as_str())),
+            SignalBinding::Uds(signal) => (
+                signal.field.clone(),
+                format!(
+                    "UDS · {} · 0x{:04X} · {}",
+                    signal.ecu, signal.did, signal.source
+                ),
+            ),
             SignalBinding::Canopen(signal) => (
                 signal.name.clone(),
                 format!(

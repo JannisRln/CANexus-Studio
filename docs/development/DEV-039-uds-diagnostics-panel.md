@@ -315,3 +315,45 @@ A profile can store up to 64 named reads. A project accepts up to 128 profiles.
 Changing an ECU clears request authorizations. Sessions, Tester Present
 activation, raw editor drafts, write payloads, received values and exchange
 history remain outside the shared profile. The selection itself is local.
+
+## Plot ODX values
+
+1. Open a project and add **ODX Browser** and **Graphics**, **Numeric Display**
+   (the value table) or **XY Plot** from Widgets. The browser can float or dock
+   independently. It shares the active catalog and target with Diagnostics.
+2. Select the ECU profile in Diagnostics or open an ODX-D or PDX file in the
+   browser. For an offline example open **demo-values.odx-d** in the bundled
+   demo project with capture stopped. Select DID **0100**. Its three byte
+   values are 1, 2 and 3. Signal Explorer also searches the loaded catalog
+   by DID, source, service and field name.
+3. Drag a numeric field to the widget. Confirm the displayed ECU, bus and
+   interval before choosing **Start**. With a measurement running, use
+   Diagnostics to select a single physical target. The demo and live routes
+   have distinct identities. **Cancel** retains the binding without polling.
+4. Use **Stop** in the polling window to prevent further reads. An exchange
+   already dispatched can finish. To restart after reopening, select the
+   matching target and catalog, select the DID and use **Configure polling**.
+
+Each active DID uses one fixed 0x22 request for all bound numeric fields of
+the selected description. The UI schedules at most one exchange at a time
+through the existing diagnostic transport. Intervals of 100, 500 (default)
+and 1000 ms are best effort. A changed target, session or catalog disarms
+polling. Ambiguous or changed definitions cannot start a read. Negative
+responses and invalid layouts cannot become numeric zeros. Text and byte
+arrays remain available in Diagnostics. Up to 32 DIDs can be active.
+Samples use a shared host receipt timestamp per response. No ECU clock
+synchronization is inferred. This view does not reconstruct samples in replay.
+Raw bus recording remains unchanged under DEV-DEC-049.
+
+Widget bindings include target, catalog source, DID, field, unit and decoding
+layout. With an active profile choose **Stage interval in ECU profile**, then
+save the project to share a preferred interval in the ECU TOML file. The
+optional table uses four uppercase hexadecimal digits per DID.
+
+```toml
+[polling_ms]
+"0100" = 500
+```
+
+Project files never arm polling. Loading a project, selecting a row or
+dropping a field alone cannot send frames.

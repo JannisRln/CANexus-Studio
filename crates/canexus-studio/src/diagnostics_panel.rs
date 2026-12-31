@@ -6,6 +6,7 @@
 mod odx;
 mod parameters;
 mod profiles;
+mod sampling;
 mod workspace;
 
 use canexus_core::uds::{DidAccess, ResetType, SessionType};
@@ -37,6 +38,7 @@ pub(crate) struct DiagnosticsPanel {
     workspace: workspace::Workspace,
     parameters: parameters::Browser,
     profiles: profiles::Profiles,
+    sampling: sampling::Sampling,
     mode: Mode,
     form: FormState,
     raw: String,
@@ -58,9 +60,11 @@ impl DiagnosticsPanel {
     /// Draws the panel. Requests go to the bus of a running measurement, or
     /// to the demo ECU, which is bounded virtual-time work.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, tx: Option<&TxLink>) {
-        if let Some(number) = self.bus.sync(snapshot, tx, &mut self.controller) {
-            self.selected = Some(number);
-            self.parameters.complete(number, &self.controller);
+        if self.sampling.idle() {
+            if let Some(number) = self.bus.sync(snapshot, tx, &mut self.controller) {
+                self.selected = Some(number);
+                self.parameters.complete(number, &self.controller);
+            }
         }
         let live = tx.map(|tx| (snapshot, tx));
         design_system::native_scope(ui, |ui| self.show_contents(ui, live));
@@ -329,6 +333,7 @@ impl DiagnosticsPanel {
             self.form.did = format!("{did:04X}");
             self.error = None;
         }
+        self.odx_fields(ui);
         match self.form.service {
             Service::SessionControl => {
                 ui.horizontal_wrapped(|ui| {

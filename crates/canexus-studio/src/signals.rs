@@ -29,7 +29,7 @@ use canexus_core::{
         service::ConsumerId,
         subscriptions::{DeliveryMode, Request, RequestedRate},
         xcp::XcpSignalKey,
-        MeasurementObjectKey as SignalKey,
+        MeasurementObjectKey as SignalKey, UdsSignalKey,
     },
 };
 use canexus_project::computed_definition::ComputedInput;
@@ -479,7 +479,15 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
     }))
 }
 
+/// Drag a numeric field without starting a diagnostic operation.
+pub(crate) fn uds_drag(response: &egui::Response, key: UdsSignalKey) {
+    response.dnd_set_drag_payload(DragPayload::Bindings(vec![SignalBinding::Uds(key)]));
+}
+
 fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> {
+    if let Some(key) = key.as_uds() {
+        return Some(SignalBinding::Uds(key.clone()));
+    }
     if let Some(key) = key.as_xcp() {
         return Some(SignalBinding::Xcp(key.reference()?));
     }
@@ -509,6 +517,15 @@ fn resolve_binding(
                 key: ecus.key(xcp)?.into_object(),
                 message_name: "XCP".into(),
                 unit: String::new(),
+                labels: Vec::new(),
+                color: 0,
+            });
+        }
+        SignalBinding::Uds(signal) => {
+            return binding.valid().then(|| SeriesMeta {
+                key: SignalKey::Uds(signal.clone()),
+                message_name: format!("UDS {} 0x{:04X}", signal.ecu, signal.did),
+                unit: signal.unit.clone(),
                 labels: Vec::new(),
                 color: 0,
             });
@@ -696,6 +713,8 @@ impl GraphicsInstance {
 #[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
+    /// New explicit selection only. Never reconstructed from saved project data.
+    uds_drop: Option<UdsSignalKey>,
     active: Vec<(Panel, String, DisplayKind)>,
     /// Signals other open widgets need, for example an operating point.
     inputs: Vec<(Panel, XcpSignalKey)>,
@@ -2121,12 +2140,25 @@ impl SignalWorkspace {
         matches
     }
 
-    /// Draws the Signal Explorer panel.
+    #[cfg(test)]
     pub fn show_explorer(&mut self, ui: &mut egui::Ui) {
-        design_system::native_scope(ui, |ui| self.show_explorer_native(ui));
+        self.show_explorer_with_uds(ui, |_, _| 0);
     }
 
-    fn show_explorer_native(&mut self, ui: &mut egui::Ui) {
+    /// The diagnostic panel owns the catalog. Search and drop targets are shared.
+    pub(crate) fn show_explorer_with_uds(
+        &mut self,
+        ui: &mut egui::Ui,
+        uds: impl FnOnce(&mut egui::Ui, &str) -> usize,
+    ) {
+        design_system::native_scope(ui, |ui| self.show_explorer_native(ui, uds));
+    }
+
+    fn show_explorer_native(
+        &mut self,
+        ui: &mut egui::Ui,
+        uds: impl FnOnce(&mut egui::Ui, &str) -> usize,
+    ) {
         if let Some(error) = &self.startup_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -2158,7 +2190,8 @@ impl SignalWorkspace {
         let provider_matches = self.show_favorites(ui, &latest)
             + self.show_computed_signals(ui, &latest)
             + self.show_xcp_signals(ui, &latest)
-            + self.show_canopen_signals(ui, &latest);
+            + self.show_canopen_signals(ui, &latest)
+            + uds(ui, &self.search);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -2377,6 +2410,7 @@ impl SignalWorkspace {
             SignalBinding::Xcp(xcp) => self.ecus.key(xcp).is_some_and(|key| {
                 key.response_id() == event.value.id() && key.channel() == event.channel
             }),
+            SignalBinding::Uds(_) => false,
             SignalBinding::Canopen(_) | SignalBinding::Computed(_) => {
                 let key = resolve_binding(&[], &self.ecus, binding).map(|meta| meta.key);
                 self.hub.as_ref().zip(key).is_some_and(|(hub, key)| {
@@ -2527,6 +2561,30 @@ impl SignalWorkspace {
         } else {
             self.plot.report_link(message);
         }
+    }
+
+    /// A successful binding can offer a sampling dialog. It cannot authorize TX.
+    pub(crate) fn take_uds_drop(&mut self) -> Option<UdsSignalKey> {
+        self.project_graphics.as_mut()?.uds_drop.take()
+    }
+
+    pub(crate) fn uds_hub(&self) -> Option<&SignalHub> {
+        self.hub.as_ref()
+    }
+
+    /// One entry per active consumer. The diagnostic scheduler shares reads by DID.
+    pub(crate) fn uds_keys(&self) -> impl Iterator<Item = &UdsSignalKey> {
+        self.project_graphics.iter().flat_map(|graphics| {
+            graphics
+                .instances
+                .iter()
+                .filter(|view| {
+                    graphics.active.iter().any(|(panel, _, kind)| {
+                        *panel == view.panel && *kind != DisplayKind::Calibration
+                    })
+                })
+                .flat_map(|view| view.resolved.iter().filter_map(SignalKey::as_uds))
+        })
     }
 
     pub(crate) fn project_graphics_preferences(&self) -> Vec<(Panel, PlotPreferences)> {
@@ -2718,6 +2776,7 @@ impl SignalWorkspace {
         let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
         let catalog = hub.with_state(|state| {
             (state.data_generation() == data_generation).then(|| match binding {
+                SignalBinding::Uds(_) => Vec::new(), // UDS uses portable Bindings, never a streaming catalog.
                 SignalBinding::Canopen(_) => state.frame_catalog(),
                 SignalBinding::Computed(_) => {
                     let entries = self.computed.entries().iter();
@@ -2739,16 +2798,27 @@ impl SignalWorkspace {
         panel: Panel,
         new: &[SignalBinding],
     ) -> Result<Vec<SignalBinding>, &'static str> {
-        let view = self
+        let graphics = self
             .project_graphics
             .as_ref()
-            .ok_or("Project measurement widgets are unavailable.")?
+            .ok_or("Project measurement widgets are unavailable.")?;
+        let view = graphics
             .instances
             .iter()
             .find(|view| view.panel == panel)
             .ok_or("Destination widget is no longer available.")?;
         let mut bindings = view.bindings.clone();
         for binding in new {
+            if matches!(binding, SignalBinding::Uds(_)) {
+                let (_, _, kind) = graphics
+                    .active
+                    .iter()
+                    .find(|(id, ..)| *id == panel)
+                    .ok_or("Destination widget is no longer active.")?;
+                if *kind == DisplayKind::Calibration {
+                    return Err("UDS readings cannot be used for calibration.");
+                }
+            }
             if !binding.valid() {
                 return Err("Invalid signal binding.");
             }
@@ -2880,16 +2950,39 @@ impl SignalWorkspace {
             .project_graphics
             .as_mut()
             .ok_or("Project measurement widgets are unavailable.")?;
-        let view = graphics
+        let index = graphics
             .instances
-            .iter_mut()
-            .find(|view| view.panel == panel)
+            .iter()
+            .position(|view| view.panel == panel)
             .ok_or("Destination widget is no longer available.")?;
+        let view = &mut graphics.instances[index];
         if view.bindings != bindings {
-            let new = bindings.iter().filter(|one| !view.bindings.contains(one));
-            self.favorites.used(&new.cloned().collect::<Vec<_>>());
-            view.bindings = bindings;
+            let new = bindings
+                .iter()
+                .filter(|one| !view.bindings.contains(one))
+                .cloned()
+                .collect::<Vec<_>>();
+            let previous = std::mem::replace(&mut view.bindings, bindings);
             graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
+            let mut first_read = None;
+            for binding in &new {
+                let SignalBinding::Uds(key) = binding else {
+                    continue;
+                };
+                if !graphics.instances[index]
+                    .resolved
+                    .contains(&SignalKey::Uds(key.clone()))
+                {
+                    graphics.instances[index].bindings = previous;
+                    graphics.reconcile(self.library.slots(), &self.ecus, Some(hub));
+                    return Err("UDS subscription rejected by the shared decoder.");
+                }
+                first_read.get_or_insert(key);
+            }
+            self.favorites.used(&new);
+            if let Some(key) = first_read {
+                graphics.uds_drop = Some(key.clone());
+            }
         }
         Ok(())
     }
@@ -2980,7 +3073,10 @@ impl SignalWorkspace {
                         )
                         .map(|_| ()),
                     DragPayload::Bindings(bindings) => {
-                        if bindings.len() > 1 {
+                        if matches!(bindings.as_slice(), [SignalBinding::Uds(_)]) {
+                            ready =
+                                "Release to add this UDS field. Polling needs explicit approval.";
+                        } else if bindings.len() > 1 {
                             many = format!("Release to add {} signals", bindings.len());
                             ready = &many;
                         }
@@ -4281,6 +4377,142 @@ SG_ DoorOpen : 16|1@1+ (1,0) [0|1] \"\" Vector__XXX\n";
         assert_eq!(instance.preferences(), decoded);
         preferences.numeric_precision = Some(10);
         assert!(!preferences.valid());
+    }
+
+    fn uds_speed() -> UdsSignalKey {
+        UdsSignalKey {
+            ecu: "Engine".into(),
+            source: "vehicle.odx-d · Base".into(),
+            did: 0x1234,
+            field: "Speed".into(),
+            unit: "rpm".into(),
+            layout: "u16-be".into(),
+        }
+    }
+
+    #[test]
+    fn dragging_a_numeric_field_reaches_the_graphics_drop_zone() {
+        let mut workspace = SignalWorkspace::new();
+        let panel = Panel::ProjectWidget(1);
+        workspace.install_project_graphics(
+            vec![(panel, PlotPreferences::default())],
+            vec![(panel, "Graphics".into(), DisplayKind::Graphics)],
+            |_| true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        let start = egui::pos2(45.0, 20.0);
+        let end = egui::pos2(300.0, 300.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![],
+            vec![button(end, false)],
+        ] {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = ui.add_sized(
+                    [120.0, 40.0],
+                    egui::Button::new("Speed").sense(egui::Sense::click_and_drag()),
+                );
+                uds_drag(&response, uds_speed());
+                workspace.show_project_graphics(ui, panel);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(workspace.take_uds_drop(), Some(uds_speed()));
+        assert_eq!(workspace.uds_keys().count(), 1);
+    }
+
+    #[test]
+    fn uds_drop_shares_a_passive_subscription_and_restores_without_prompting() {
+        let signal = uds_speed();
+        let binding = SignalBinding::Uds(signal.clone());
+        let meta = resolve_binding(&[], &EcuRoutes::default(), &binding).unwrap();
+        assert_eq!(meta.unit, "rpm");
+        assert_eq!(binding_for_key(&[], &meta.key).as_ref(), Some(&binding));
+        let mut workspace = SignalWorkspace::new();
+        let active = [
+            DisplayKind::Graphics,
+            DisplayKind::Numeric,
+            DisplayKind::Xy,
+            DisplayKind::Calibration,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            (
+                Panel::ProjectWidget(i as u16 + 1),
+                kind.name().to_owned(),
+                kind,
+            )
+        })
+        .collect::<Vec<_>>();
+        let views = active
+            .iter()
+            .map(|(panel, ..)| (*panel, PlotPreferences::default()))
+            .collect();
+        workspace.install_project_graphics(views, active.clone(), |_| true, false);
+        for (panel, _, _) in &active[..3] {
+            workspace
+                .add_project_bindings(*panel, std::slice::from_ref(&binding))
+                .unwrap();
+            assert_eq!(workspace.take_uds_drop().as_ref(), Some(&signal));
+            workspace
+                .add_project_bindings(*panel, std::slice::from_ref(&binding))
+                .unwrap();
+            assert!(workspace.take_uds_drop().is_none());
+        }
+        assert!(workspace
+            .add_project_bindings(active[3].0, std::slice::from_ref(&binding))
+            .is_err());
+        let mut malformed = signal.clone();
+        malformed.layout.clear();
+        assert!(workspace
+            .add_project_bindings(active[0].0, &[SignalBinding::Uds(malformed)])
+            .is_err());
+        assert!(workspace.take_uds_drop().is_none());
+        assert_eq!(workspace.uds_keys().count(), 3);
+        assert_eq!(workspace.selected_count(), 1);
+        let mut saved = workspace.project_graphics_preferences();
+        let text = toml::to_string(&saved[0].1).unwrap();
+        let restored: PlotPreferences = toml::from_str(&text).unwrap();
+        assert!(restored.valid());
+        assert_eq!(saved[0].1, restored);
+        saved[0].1 = restored;
+        workspace.install_project_graphics(saved, active, |_| true, false);
+        assert!(workspace.take_uds_drop().is_none());
+        let hub = workspace.uds_hub().unwrap();
+        let reading = || {
+            hub.with_state(|state| {
+                numeric_rows(state, std::slice::from_ref(&meta.key), None).remove(0)
+            })
+        };
+        assert!(!reading().valid);
+        hub.submit_uds(signal, Some(3250.5));
+        let row = reading();
+        assert!(row.name.contains("Speed"));
+        assert_eq!(row.unit, "rpm");
+        assert!(row.valid && row.timestamp.is_some());
+        assert_eq!(row.value, "3250.5");
+        workspace.update_project_graphics(Vec::new(), |_| false);
+        assert_eq!(workspace.uds_keys().count(), 0);
     }
 
     #[test]

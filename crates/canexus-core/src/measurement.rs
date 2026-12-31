@@ -58,6 +58,27 @@ pub enum MeasurementObjectKey {
     External(external::ExternalSignalKey),
     /// A signal computed from others by a formula of the project.
     Computed(ComputedSignalKey),
+    /// One physical field of a ReadDataByIdentifier response.
+    Uds(UdsSignalKey),
+}
+
+/// Portable identity for a single numeric field of a diagnostic response.
+/// An identity does not authorize or start requests.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdsSignalKey {
+    /// Target profile and route.
+    pub ecu: String,
+    /// Catalog and diagnostic layer.
+    pub source: String,
+    /// ReadDataByIdentifier parameter.
+    pub did: u16,
+    /// Field identifier within this DID.
+    pub field: String,
+    /// Unit of the converted physical value.
+    pub unit: String,
+    /// Stable descriptor of the decoding rules.
+    pub layout: String,
 }
 
 /// Identity of a computed signal. Its name, unit and formula can change.
@@ -78,12 +99,26 @@ impl MeasurementObjectKey {
         })
     }
 
+    /// Returns the diagnostic field identity for UDS objects.
+    #[must_use]
+    pub fn as_uds(&self) -> Option<&UdsSignalKey> {
+        if let Self::Uds(key) = self {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
     /// Returns the DBC-specific identity only for DBC objects.
     #[must_use]
     pub fn as_dbc(&self) -> Option<&DbcSignalKey> {
         match self {
             Self::Dbc(key) => Some(key),
-            Self::Xcp(_) | Self::Canopen(_) | Self::External(_) | Self::Computed(_) => None,
+            Self::Xcp(_)
+            | Self::Canopen(_)
+            | Self::External(_)
+            | Self::Computed(_)
+            | Self::Uds(_) => None,
         }
     }
 
@@ -91,7 +126,11 @@ impl MeasurementObjectKey {
     #[must_use]
     pub fn as_xcp(&self) -> Option<&xcp::XcpSignalKey> {
         match self {
-            Self::Dbc(_) | Self::Canopen(_) | Self::External(_) | Self::Computed(_) => None,
+            Self::Dbc(_)
+            | Self::Canopen(_)
+            | Self::External(_)
+            | Self::Computed(_)
+            | Self::Uds(_) => None,
             Self::Xcp(key) => Some(key),
         }
     }
@@ -101,7 +140,9 @@ impl MeasurementObjectKey {
     pub fn as_canopen(&self) -> Option<&frame_source::CanopenSignalKey> {
         match self {
             Self::Canopen(key) => Some(key),
-            Self::Dbc(_) | Self::Xcp(_) | Self::External(_) | Self::Computed(_) => None,
+            Self::Dbc(_) | Self::Xcp(_) | Self::External(_) | Self::Computed(_) | Self::Uds(_) => {
+                None
+            }
         }
     }
 
@@ -110,7 +151,9 @@ impl MeasurementObjectKey {
     pub fn as_computed(&self) -> Option<&ComputedSignalKey> {
         match self {
             Self::Computed(key) => Some(key),
-            Self::Dbc(_) | Self::Xcp(_) | Self::Canopen(_) | Self::External(_) => None,
+            Self::Dbc(_) | Self::Xcp(_) | Self::Canopen(_) | Self::External(_) | Self::Uds(_) => {
+                None
+            }
         }
     }
 
@@ -129,6 +172,7 @@ impl MeasurementObjectKey {
             Self::Canopen(key) => &key.signal().name,
             Self::External(key) => &key.object,
             Self::Computed(key) => &key.id,
+            Self::Uds(key) => &key.field,
         }
     }
 
@@ -141,6 +185,7 @@ impl MeasurementObjectKey {
             Self::Canopen(key) => key.source_label(),
             Self::External(key) => format!("{} / {}", key.provider, key.resource),
             Self::Computed(_) => "Computed".to_owned(),
+            Self::Uds(key) => format!("UDS {} · 0x{:04X}", key.ecu, key.did),
         }
     }
 }
@@ -169,6 +214,8 @@ pub enum MeasurementSessionId {
     Live(SessionHandle),
     /// A distinct offline recording session.
     Replay(ReplaySessionId),
+    /// Local diagnostic session, including simulated ECUs without a live capture.
+    Diagnostics(u64),
 }
 
 /// Concrete acquisition identity within a live or offline session.
@@ -389,6 +436,15 @@ pub enum SampleProvenance {
         /// Plan-local signal identity, never an address or persistent selector.
         signal: u64,
     },
+    /// Host receipt of a completed diagnostic exchange, not an ECU sample clock.
+    Uds {
+        /// Runtime diagnostic source.
+        source: SourceId,
+        /// Provider-local channel.
+        channel: ChannelId,
+        /// Requested DID.
+        did: u16,
+    },
     /// Passive external measurement observation, not a fabricated CAN event.
     External {
         source: SourceId,
@@ -418,7 +474,7 @@ impl SampleProvenance {
             | Self::J1939Transfer { event_id, .. }
             | Self::XcpDaq { event_id, .. }
             | Self::XcpPoll { event_id, .. } => Some(event_id),
-            Self::External { .. } => None,
+            Self::External { .. } | Self::Uds { .. } => None,
             Self::Computed { event_id, .. } => event_id,
         }
     }
@@ -562,6 +618,22 @@ impl<'a> MeasurementSample<'a> {
                 source == observed_source.source
                     && channel == observed_source.channel
                     && object_id == object.wire_id
+            }
+            (
+                MeasurementObjectKey::Uds(object),
+                SampleProvenance::Uds {
+                    source,
+                    channel,
+                    did,
+                },
+            ) => {
+                source == observed_source.source
+                    && channel == observed_source.channel
+                    && did == object.did
+                    && matches!(
+                        observed_source.session,
+                        MeasurementSessionId::Diagnostics(_)
+                    )
             }
             // The inputs may come from several sources.
             (MeasurementObjectKey::Computed(_), SampleProvenance::Computed { .. }) => true,

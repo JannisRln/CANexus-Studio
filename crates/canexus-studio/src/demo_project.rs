@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Project-relative path and content of every bundled file.
-pub(crate) const FILES: [(&str, &[u8]); 17] = [
+pub(crate) const FILES: [(&str, &[u8]); 18] = [
     (
         "canexus.toml",
         include_bytes!("../assets/demo-project/canexus.toml"),
@@ -21,6 +21,10 @@ pub(crate) const FILES: [(&str, &[u8]); 17] = [
     (
         "canexus/computed/battery-power.toml",
         include_bytes!("../assets/demo-project/canexus/computed/battery-power.toml"),
+    ),
+    (
+        "demo-values.odx-d",
+        include_bytes!("../assets/demo-project/demo-values.odx-d"),
     ),
     (
         "vehicle.odx-d",
