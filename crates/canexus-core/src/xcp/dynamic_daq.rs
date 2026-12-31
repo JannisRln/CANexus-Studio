@@ -387,6 +387,21 @@ pub struct Fitted {
     pub left: Vec<u64>,
 }
 
+// GET_DAQ_EVENT_INFO limits each event independently of the global DAQ pool.
+fn reserve_event_list(
+    events: &[EventInfo],
+    used: &mut HashMap<u16, u8>,
+    id: u16,
+) -> Option<EventInfo> {
+    let event = events.iter().find(|info| info.event == id)?;
+    let count = used.entry(id).or_default();
+    if !event.supports_daq() || *count >= event.max_lists {
+        return None;
+    }
+    *count += 1;
+    Some(*event)
+}
+
 /// Reduces `requests` to what fits into `room`. The slowest lists give up
 /// their signals first, because reading them one by one costs them least.
 pub(super) fn fit(
@@ -408,6 +423,7 @@ pub(super) fn fit(
         info.and_then(|info| info.period_ns()).unwrap_or(u64::MAX)
     };
     let mut keep: Vec<(ListSpec, Vec<Vec<u64>>)> = Vec::new();
+    let mut used = HashMap::new();
     for request in requests {
         let members: Vec<&Target> = request
             .signals
@@ -415,7 +431,9 @@ pub(super) fn fit(
             .filter_map(|id| targets.get(id).copied())
             .filter(|target| measurable(target.mapped.codec().kind().bytes(), capacity, resolution))
             .collect();
-        if members.is_empty() {
+        // Only nonempty lists consume a slot. Keep request order on ties.
+        if members.is_empty() || reserve_event_list(events, &mut used, request.spec.event).is_none()
+        {
             continue;
         }
         let timestamp = list_timestamp(
@@ -501,17 +519,12 @@ impl Transaction {
         let capacity = usize::from(connection.max_dto);
         let mut lists = Vec::with_capacity(requests.len());
         let mut mapped_lists = Vec::with_capacity(requests.len());
+        let mut used = HashMap::new();
         for (index, request) in requests.iter().enumerate() {
             let spec = request.spec;
-            let event = events
-                .iter()
-                .find(|event| event.event == spec.event)
-                .copied()
+            let event = reserve_event_list(events, &mut used, spec.event)
                 .ok_or(daq::Error::UnsupportedProfile)?;
-            if usize::from(spec.list) != index
-                || !supports(processor, spec)
-                || !event.supports_daq()
-            {
+            if usize::from(spec.list) != index || !supports(processor, spec) {
                 return Err(daq::Error::UnsupportedProfile);
             }
             let members = request
@@ -801,6 +814,48 @@ mod tests {
         let result = fitted(&[list(0, 1..=3)], &targets, Room::default());
         assert_eq!(result.lists[0].signals, [1, 2]);
         assert_eq!(result.left, [3]);
+    }
+
+    #[test]
+    fn event_capacity_is_independent_and_checked_before_free_daq() {
+        let targets: Vec<_> = (1..=3).map(|id| target(id, Width::Four)).collect();
+        let mut lists = [list(0, 1..=1), list(1, 2..=2), list(2, 3..=3)];
+        lists[1].spec.event = 0;
+        lists[2].spec.event = 1;
+        let mut events = [event(0, 1), event(1, 100)];
+        assert!(matches!(
+            Transaction::new(CONNECTION, PROCESSOR, RESOLUTION, &events, &lists, &targets),
+            Err(daq::Error::UnsupportedProfile)
+        ));
+        let result = fitted(
+            &lists,
+            &targets,
+            Room {
+                lists: 2,
+                packets: 2,
+            },
+        );
+        assert_eq!(result.left, [2]);
+        assert_eq!(result.lists.len(), 2);
+        assert_eq!(result.lists[1].spec.list, 1);
+        assert_eq!(result.lists[1].spec.event, 1);
+        assert_eq!(result.lists[1].signals, [3]);
+        events[0].max_lists = 2;
+        Transaction::new(CONNECTION, PROCESSOR, RESOLUTION, &events, &lists, &targets).unwrap();
+    }
+
+    #[test]
+    fn empty_lists_do_not_reserve_event_slots() {
+        let targets = [
+            target(1, Width::Eight),
+            target(2, Width::One),
+            target(3, Width::One),
+        ];
+        let lists = [list(0, 1..=1), list(0, 2..=2), list(7, 3..=3)];
+        let result = fitted(&lists, &targets, Room::default());
+        assert_eq!(result.left, [1, 3]);
+        assert_eq!(result.lists.len(), 1);
+        assert_eq!(result.lists[0].signals, [2]);
     }
 
     #[test]
